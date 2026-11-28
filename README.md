@@ -293,15 +293,19 @@ an active configured guard can also identify a pause. Other changes remain
 unattributed. Absence of attribution is never presented as proof of manual
 intervention, a phase-guard trip, or a full tank.
 
-### Score and statistics entities
+### Overall energy-use efficiency sensor
 
-`sensor.energy_advisor_performance` is a measurement from 0 to 100. Its
+Evaluation exposes **one sensor**, `sensor.energy_advisor_performance`, named
+**Overall energy-use efficiency**. Its state is an overall 0–100 score, displayed
+as a percentage, combining price capture, battery value, water heating and control
+quality. It is **not the battery's round-trip efficiency** or a physical
+energy-conversion efficiency measurement. Its
 `yesterday`, `rolling_7_days`, `rolling_30_days`, `data_quality`, `evaluated_date`,
 `status` and `top_losses` attributes contain the report and the three largest
 identified costs/risks. Overlapping loss categories are not summed.
 The detailed `yesterday`/`data_quality` attributes remain available live and in
 integration storage, but are excluded from Recorder to avoid its attribute-size
-limit; the numeric states retain long-term statistics.
+limit; the overall score retains long-term statistics (`state_class: measurement`).
 
 The default score consists of:
 
@@ -321,19 +325,11 @@ The default score consists of:
 Genuinely inapplicable components are excluded and remaining weights normalized;
 missing required evidence is never treated as inapplicable or neutral.
 
-Separate numeric sensors keep long-term statistics:
-
-| Entity suffix after `sensor.energy_advisor_` | Unit / statistics |
-|---|---|
-| `daily_savings` | Currency (SEK), monetary daily total |
-| `battery_capture_ratio` | %, measurement |
-| `max_phase_current` | A, current measurement |
-| `tariff_window_peak` | kW, power measurement |
-| `export_loss` | Currency (SEK), monetary daily total |
-| `inverter_writes` | writes, daily total |
-
-Monetary/count totals carry explicit daily reset metadata; they are not
-`total_increasing` because corrections and savings can be negative. Seven-/30-day
+Savings, battery capture and efficiency, phase currents, tariff peaks, export
+losses and inverter writes are report attributes, not separate evaluation
+entities. On upgrade, the six separate evaluation entities from earlier versions
+are removed automatically; the overall sensor keeps its identity and existing
+planner/heater entities are unchanged. Seven-/30-day
 figures show included/excluded calendar days. Scored-day money, energy and counts
 are summed, ratios are recomputed from their denominators, scores are averaged,
 and peaks use maxima. Independently recoverable Recorder totals are also exposed

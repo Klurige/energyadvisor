@@ -28,6 +28,14 @@ _LEGACY_SENSOR_KEYS: dict[str, str] = {
     "base_load": "load_forecast",
     "waterheaterschedule": "waterheater",
 }
+_REMOVED_PERFORMANCE_SENSOR_KEYS = (
+    "daily_savings",
+    "battery_capture_ratio",
+    "max_phase_current",
+    "tariff_window_peak",
+    "export_loss",
+    "inverter_writes",
+)
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -118,7 +126,17 @@ async def _async_migrate_entity_registry(
 
         return updates or None
 
+    removed_performance_ids = {
+        build_sensor_unique_id(entry, key) for key in _REMOVED_PERFORMANCE_SENSOR_KEYS
+    }
     for entity_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (
+            entity_entry.platform == DOMAIN
+            and entity_entry.domain == "sensor"
+            and entity_entry.unique_id in removed_performance_ids
+        ):
+            registry.async_remove(entity_entry.entity_id)
+            continue
         sensor_key = _registry_entry_sensor_key(entity_entry)
         if sensor_key == "waterheater" and entity_entry.domain == "sensor":
             registry.async_remove(entity_entry.entity_id)

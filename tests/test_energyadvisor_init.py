@@ -236,6 +236,78 @@ async def test_entity_registry_migration_uses_preferred_entity_ids(hass):
     assert hass.states.get("sensor.energy_advisor_solar_forecast") is None
 
 
+@pytest.mark.parametrize("unique_id", [None, "nordpool_test"])
+async def test_registry_migration_removes_only_retired_evaluation_entities(
+    hass, unique_id
+):
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=unique_id)
+    other_entry = MockConfigEntry(domain=DOMAIN, unique_id="other")
+    entry.add_to_hass(hass)
+    other_entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    removed_ids = []
+    for key in (
+        "daily_savings",
+        "battery_capture_ratio",
+        "max_phase_current",
+        "tariff_window_peak",
+        "export_loss",
+        "inverter_writes",
+    ):
+        created = registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            build_sensor_unique_id(entry, key),
+            config_entry=entry,
+        )
+        renamed = registry.async_update_entity(
+            created.entity_id, new_entity_id=f"sensor.custom_{key}"
+        )
+        removed_ids.append(renamed.entity_id)
+
+    kept = [
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            build_sensor_unique_id(entry, "performance"),
+            config_entry=entry,
+            suggested_object_id="my_energy_efficiency",
+        ),
+        registry.async_get_or_create(
+            "binary_sensor",
+            DOMAIN,
+            build_sensor_unique_id(entry, "waterheater"),
+            config_entry=entry,
+            suggested_object_id="energy_advisor_waterheater",
+        ),
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "unrelated_daily_savings",
+            config_entry=entry,
+        ),
+        registry.async_get_or_create(
+            "sensor",
+            "other_integration",
+            build_sensor_unique_id(entry, "daily_savings"),
+            config_entry=entry,
+        ),
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            build_sensor_unique_id(other_entry, "daily_savings"),
+            config_entry=other_entry,
+        ),
+    ]
+
+    await _async_migrate_entity_registry(hass, entry)
+    await _async_migrate_entity_registry(hass, entry)
+
+    assert all(registry.async_get(entity_id) is None for entity_id in removed_ids)
+    for entity in kept:
+        assert registry.async_get(entity.entity_id) == entity
+
+
 async def test_async_setup_entry_stores_runtime_data_and_registers_reload_listener(
     hass,
 ):

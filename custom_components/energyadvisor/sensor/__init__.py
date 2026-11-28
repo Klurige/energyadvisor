@@ -28,7 +28,7 @@ from ..const import (
 )
 from ..models import EnergyAdvisorRuntimeData
 from ..coordinators.performance_coordinator import PerformanceCoordinator
-from .performance import DESCRIPTIONS as PERFORMANCE_DESCRIPTIONS, PerformanceSensor
+from .performance import PerformanceSensor
 from ..coordinators.grid_resale_coordinator import GridResaleCoordinator
 from .gridresalesensor import GridResaleSensor
 from ..coordinators.heating_forecast_coordinator import HeatingForecastCoordinator
@@ -228,10 +228,7 @@ async def async_setup_entry(
     )
     runtime_data.performance_coordinator = performance
     await performance.async_setup()
-    entities.extend(
-        PerformanceSensor(performance, entry, device_info, description)
-        for description in PERFORMANCE_DESCRIPTIONS
-    )
+    entities.append(PerformanceSensor(performance, entry, device_info))
 
     async_add_entities(entities, True)
     coordinator.start()

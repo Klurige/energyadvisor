@@ -534,13 +534,7 @@
   },
   "entity": {
     "sensor": {
-      "performance": { "name": "Prestanda" },
-      "daily_savings": { "name": "Daglig besparing" },
-      "battery_capture_ratio": { "name": "Batteriets utnyttjandegrad" },
-      "max_phase_current": { "name": "Högsta fasström" },
-      "tariff_window_peak": { "name": "Effekttopp i avgiftsfönstret" },
-      "export_loss": { "name": "Exportförlust" },
-      "inverter_writes": { "name": "Skrivningar till växelriktaren" },
+      "performance": { "name": "Total energieffektivitet" },
       "grid_resale": {
         "name": "Återexporterad nätenergi"
       },

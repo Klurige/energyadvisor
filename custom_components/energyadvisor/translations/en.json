@@ -534,13 +534,7 @@
   },
   "entity": {
     "sensor": {
-      "performance": { "name": "Performance" },
-      "daily_savings": { "name": "Daily savings" },
-      "battery_capture_ratio": { "name": "Battery capture ratio" },
-      "max_phase_current": { "name": "Max phase current" },
-      "tariff_window_peak": { "name": "Tariff window peak" },
-      "export_loss": { "name": "Export loss" },
-      "inverter_writes": { "name": "Inverter writes" },
+      "performance": { "name": "Overall energy-use efficiency" },
       "grid_resale": {
         "name": "Grid energy re-exported"
       },

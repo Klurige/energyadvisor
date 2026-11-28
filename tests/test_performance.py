@@ -708,7 +708,7 @@ async def test_platform_always_starts_performance_and_registers_sensors(legacy_e
         for entity in add_entities.call_args.args[0]
         if isinstance(entity, PerformanceSensor)
     ]
-    assert len(sensors) == 7
+    assert len(sensors) == 1
     assert all(sensor.coordinator is coordinator for sensor in sensors)
 
 
@@ -717,26 +717,48 @@ def test_performance_settings_have_no_enable_switch():
     assert "performance_enabled" not in {str(key) for key in schema.schema}
 
 
-def test_numeric_performance_sensors_use_statistics_compatible_metadata():
+@pytest.mark.parametrize("score", [73.0, None])
+def test_performance_sensor_exposes_overall_score_and_keeps_details_in_attributes(
+    score,
+):
     from homeassistant.components.sensor import SensorStateClass
     from custom_components.energyadvisor.sensor.performance import (
-        DESCRIPTIONS,
         PerformanceSensor,
     )
 
     report = evaluate_day(evidence(), EvaluationSettings())
+    report["score"] = score
+    report["battery"]["capture_ratio_pct"] = 42.0
+    report["battery"]["round_trip_efficiency_pct"] = 89.0
+    if score is None:
+        report["status"] = "insufficient_data"
     coordinator = MagicMock()
-    coordinator.price._currency = "SEK"
-    coordinator.data = {"yesterday": report}
-    entry = SimpleNamespace(unique_id="test", options={})
-    sensors = {
-        d.key: PerformanceSensor(coordinator, entry, {}, d) for d in DESCRIPTIONS
+    coordinator.data = {
+        "yesterday": report,
+        "rolling_7_days": {"score": 65},
+        "rolling_30_days": {"score": 70},
     }
-    assert sensors["performance"].state_class == SensorStateClass.MEASUREMENT
-    assert sensors["daily_savings"].state_class == SensorStateClass.TOTAL
-    assert sensors["daily_savings"].native_unit_of_measurement == "SEK"
-    assert sensors["max_phase_current"].native_unit_of_measurement == "A"
-    assert sensors["tariff_window_peak"].native_unit_of_measurement == "kW"
+    entry = SimpleNamespace(unique_id="test", options={})
+    sensor = PerformanceSensor(coordinator, entry, {})
+    assert sensor.native_value == score
+    assert sensor.state_class == SensorStateClass.MEASUREMENT
+    assert sensor.native_unit_of_measurement == "%"
+    assert sensor.entity_id == "sensor.energy_advisor_performance"
+    assert sensor.unique_id == "test_performance"
+    attributes = sensor.extra_state_attributes
+    assert attributes["yesterday"] == report
+    assert attributes["status"] == report["status"]
+    assert attributes["rolling_7_days"] == coordinator.data["rolling_7_days"]
+    assert attributes["rolling_30_days"] == coordinator.data["rolling_30_days"]
+
+
+def test_performance_sensor_before_first_evaluation():
+    from custom_components.energyadvisor.sensor.performance import PerformanceSensor
+
+    coordinator = MagicMock(data=None)
+    sensor = PerformanceSensor(coordinator, SimpleNamespace(unique_id="test"), {})
+    assert sensor.native_value is None
+    assert sensor.extra_state_attributes["status"] == "not_evaluated"
 
 
 @pytest.mark.asyncio
