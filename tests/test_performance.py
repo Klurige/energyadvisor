@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import date, datetime
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -759,6 +760,48 @@ def test_performance_sensor_before_first_evaluation():
     sensor = PerformanceSensor(coordinator, SimpleNamespace(unique_id="test"), {})
     assert sensor.native_value is None
     assert sensor.extra_state_attributes["status"] == "not_evaluated"
+
+
+@pytest.mark.asyncio
+async def test_performance_sensor_registers_with_initial_update_and_receives_reports(
+    hass, freezer
+):
+    from homeassistant.helpers.entity_component import EntityComponent
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+    from custom_components.energyadvisor.sensor.performance import PerformanceSensor
+
+    freezer.move_to("2026-11-28T12:00:00+00:00")
+    entry = MockConfigEntry(domain="energyadvisor", unique_id="test")
+    entry.add_to_hass(hass)
+    coordinator = PerformanceCoordinator(
+        hass, entry, SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), None
+    )
+    coordinator._publish()
+    sensor = PerformanceSensor(coordinator, entry, {})
+    component = EntityComponent(logging.getLogger(__name__), "sensor", hass)
+
+    await component.async_add_entities([sensor], update_before_add=True)
+    state = hass.states.get("sensor.energy_advisor_performance")
+    assert state is not None
+    assert state.state == "unknown"
+    assert state.attributes["status"] == "not_evaluated"
+
+    # Generic entity refreshes must not invoke a nonexistent polling method.
+    await sensor.async_update()
+    report = evaluate_day(evidence(), EvaluationSettings())
+    report["score"] = 73.0
+    coordinator._state["results"][DAY.isoformat()] = report
+    coordinator._publish()
+    await hass.async_block_till_done()
+    state = hass.states.get(sensor.entity_id)
+    assert state.state == "73.0"
+    assert state.attributes["yesterday"] == report
+
+    await component.async_remove_entity(sensor.entity_id)
+    await coordinator.async_shutdown()
 
 
 @pytest.mark.asyncio

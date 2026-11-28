@@ -32,6 +32,9 @@ class PerformanceSensor(CoordinatorEntity[PerformanceCoordinator], SensorEntity)
         self._attr_unique_id = build_sensor_unique_id(entry, DESCRIPTION.key)
         self.entity_id = "sensor.energy_advisor_performance"
 
+    async def async_update(self) -> None:
+        """Reports are pushed by evaluation, not fetched on entity refresh."""
+
     @property
     def native_value(self) -> float | int | None:
         report = (self.coordinator.data or {}).get("yesterday")
