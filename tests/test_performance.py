@@ -2,6 +2,9 @@
 
 from dataclasses import replace
 from datetime import date, datetime
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -40,6 +43,60 @@ from custom_components.energyadvisor.services import async_setup_performance_ser
 
 DAY = date(2026, 11, 27)
 START, END = day_bounds(DAY, "Europe/Stockholm")
+
+
+def test_sensor_platform_imports_with_modern_target_api_without_legacy_helper():
+    """Cold-load in an executor, matching HA's platform import path."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            """
+from concurrent.futures import ThreadPoolExecutor
+import importlib
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+from homeassistant.helpers import service
+
+del service.async_extract_referenced_entity_ids
+target = ModuleType("homeassistant.helpers.target")
+selection = object()
+target.TargetSelection = Mock(return_value=selection)
+target.async_extract_referenced_entity_ids = Mock(
+    return_value=SimpleNamespace(
+        referenced={"number.direct"},
+        indirectly_referenced={"number.indirect"},
+    )
+)
+sys.modules[target.__name__] = target
+
+with ThreadPoolExecutor(max_workers=1) as executor:
+    platform = executor.submit(
+        importlib.import_module, "custom_components.energyadvisor.sensor"
+    ).result(timeout=20)
+
+assert platform.PerformanceCoordinator is not None
+coordinator = importlib.import_module(
+    "custom_components.energyadvisor.coordinators.performance_coordinator"
+)
+hass = object()
+data = {"entity_id": ["number.direct"], "area_id": ["utility"], "value": 5000}
+assert coordinator._service_targets(hass, data) == {
+    "number.direct", "number.indirect"
+}
+target.TargetSelection.assert_called_once_with(data)
+target.async_extract_referenced_entity_ids.assert_called_once_with(hass, selection)
+""",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def slot(index=0, **changes):

@@ -22,9 +22,34 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.service import async_extract_referenced_entity_ids
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
+
+try:
+    from homeassistant.helpers.target import (
+        TargetSelection,
+        async_extract_referenced_entity_ids,
+    )
+except ModuleNotFoundError as err:
+    if err.name != "homeassistant.helpers.target":
+        raise
+    # Home Assistant 2025 keeps target resolution in the service helper.
+    from homeassistant.helpers.service import (
+        async_extract_referenced_entity_ids as _extract_service_targets,
+    )
+
+    def _service_targets(hass: HomeAssistant, data: dict) -> set[str]:
+        selected = _extract_service_targets(
+            hass, ServiceCall(hass, "number", "set_value", data)
+        )
+        return selected.referenced | selected.indirectly_referenced
+
+else:
+
+    def _service_targets(hass: HomeAssistant, data: dict) -> set[str]:
+        selected = async_extract_referenced_entity_ids(hass, TargetSelection(data))
+        return selected.referenced | selected.indirectly_referenced
+
 
 from ..const import DOMAIN
 from ..performance import aggregate_days, evaluate_day, finite
@@ -262,10 +287,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         if data.get("domain") != "number" or data.get("service") != "set_value":
             return
         service_data = data.get("service_data", {})
-        selected = async_extract_referenced_entity_ids(
-            self.hass, ServiceCall(self.hass, "number", "set_value", service_data)
-        )
-        targets = selected.referenced | selected.indirectly_referenced
+        targets = _service_targets(self.hass, service_data)
         value = finite(service_data.get("value"))
         if value is None:
             return
