@@ -210,6 +210,10 @@
     }
   },
   "options": {
+    "error": {
+      "performance_settings_invalid": "Check SoC bounds, fuse margin, time windows and benchmark size (maximum 1000 steps).",
+      "performance_weights_invalid": "At least one score weight must be positive."
+    },
     "step": {
       "init": {
         "title": "Energy Advisor settings",
@@ -219,6 +223,7 @@
           "battery_settings": "Battery",
           "forecast_settings": "Forecasts and household",
           "grid_metering": "Grid metering",
+          "performance": "Performance evaluation",
           "done": "Done"
         }
       },
@@ -230,6 +235,76 @@
           "grid_fees_and_credits": "Grid fees and credits",
           "taxes_and_vat": "Taxes and VAT",
           "init": "Back"
+        }
+      },
+      "performance": {
+        "title": "Performance evaluation (observer only)",
+        "menu_options": {
+          "performance_settings": "Schedule and assumptions",
+          "performance_sources": "Measured inputs and control attribution",
+          "performance_weights": "Score weights",
+          "init": "Back"
+        }
+      },
+      "performance_settings": {
+        "title": "Evaluation settings",
+        "description": "These settings affect evaluation only, never existing sensors or control. Energy counters must be AC-side. Hours are local; weekdays are 0 (Monday) to 6 (Sunday).",
+        "data": {
+          "performance_time": "Daily evaluation time",
+          "performance_capacity_kwh": "Battery capacity (kWh)",
+          "performance_charge_kw": "Maximum AC charging power (kW)",
+          "performance_discharge_kw": "Maximum AC discharging power (kW)",
+          "performance_min_soc": "Minimum SoC (%)",
+          "performance_max_soc": "Maximum SoC (%)",
+          "performance_efficiency": "Round-trip efficiency (0–1)",
+          "performance_step_kwh": "Benchmark SoC step (kWh)",
+          "performance_main_fuse_a": "Main fuse (A)",
+          "performance_phase_margin_a": "Phase safety margin (A)",
+          "performance_heating_threshold_w": "Heater active above (W)",
+          "performance_heater_kw": "Heater rated power (kW)",
+          "performance_power_tolerance_w": "Direction tolerance (W)",
+          "performance_soc_tolerance_pct": "SoC error for zero adherence score (%)",
+          "performance_tariff_start": "Tariff start hour (inclusive)",
+          "performance_tariff_end": "Tariff end hour (exclusive)",
+          "performance_tariff_weekdays": "Tariff weekdays (0–6)",
+          "performance_baseline_start": "Fixed heater pattern start hour",
+          "performance_baseline_end": "Fixed heater pattern end hour"
+        }
+      },
+      "performance_sources": {
+        "title": "Evaluation inputs",
+        "description": "Cumulative energy counters need Wh/kWh/MWh; battery and heater power need W/kW. Battery power is positive when charging. Optional automation IDs classify external control; unknown causes remain unknown.",
+        "data": {
+          "performance_import_entity": "Grid import energy",
+          "performance_export_entity": "Grid export energy",
+          "performance_phase_1_entity": "Phase 1 current",
+          "performance_phase_2_entity": "Phase 2 current",
+          "performance_phase_3_entity": "Phase 3 current",
+          "performance_charge_entity": "Battery charge energy (AC)",
+          "performance_discharge_entity": "Battery discharge energy (AC)",
+          "performance_soc_entity": "Battery SoC",
+          "performance_battery_power_entity": "Signed battery power",
+          "performance_solar_entity": "Solar energy",
+          "performance_load_entity": "Whole-house energy (including heater, excluding battery)",
+          "performance_heater_switch_entity": "Actual heater switch",
+          "performance_heater_power_entity": "Heater power",
+          "performance_heater_energy_entity": "Heater energy",
+          "performance_heater_auto_entity": "Heater automatic mode",
+          "performance_charge_limit_entity": "Inverter charging limit",
+          "performance_discharge_limit_entity": "Inverter discharging limit",
+          "performance_controller_automations": "Schedule controller automations (optional)",
+          "performance_phase_guard_automations": "Phase guard automations (optional)",
+          "performance_phase_guard_entity": "Phase guard active entity (optional)"
+        }
+      },
+      "performance_weights": {
+        "title": "Evaluation score weights",
+        "description": "Weights are normalized; their sum must be positive. Missing required data never receives a neutral score.",
+        "data": {
+          "performance_price_weight": "Price capture",
+          "performance_battery_weight": "Battery capture",
+          "performance_heater_weight": "Water heater",
+          "performance_control_weight": "Control quality"
         }
       },
       "battery_settings": {
@@ -451,8 +526,21 @@
       "description": "The tax ledger is always enabled, but cannot credit energy until four distinct shared power sensors are configured and any previous source conflicts are reviewed. The existing ledger is retained. Verify import/export under Grid metering, PV-only actual power under Solar forecast and signed battery power under Battery hardware. Battery power must be positive for charging and negative for discharging. Select Done to save."
     }
   },
+  "services": {
+    "evaluate": {
+      "name": "Evaluate performance",
+      "description": "Evaluate a completed local calendar day without changing plans or equipment."
+    }
+  },
   "entity": {
     "sensor": {
+      "performance": { "name": "Performance" },
+      "daily_savings": { "name": "Daily savings" },
+      "battery_capture_ratio": { "name": "Battery capture ratio" },
+      "max_phase_current": { "name": "Max phase current" },
+      "tariff_window_peak": { "name": "Tariff window peak" },
+      "export_loss": { "name": "Export loss" },
+      "inverter_writes": { "name": "Inverter writes" },
       "grid_resale": {
         "name": "Grid energy re-exported"
       },

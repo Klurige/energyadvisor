@@ -103,6 +103,14 @@ from .grid_resale import (
     POWER_KEYS,
     migrate_resale_options,
 )
+from .performance_config import (
+    EvaluationSettings,
+    PREFIX as PERFORMANCE_PREFIX,
+    settings_schema as performance_settings_schema,
+    sources_schema as performance_sources_schema,
+    weights_schema as performance_weights_schema,
+    serializable_options,
+)
 
 
 def _dev_default(*keys: str):
@@ -850,8 +858,72 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 "battery_settings",
                 "forecast_settings",
                 "grid_metering",
+                "performance",
                 "done",
             ],
+        )
+
+    async def async_step_performance(self, user_input=None) -> ConfigFlowResult:
+        return self.async_show_menu(
+            step_id="performance",
+            menu_options=[
+                "performance_settings",
+                "performance_sources",
+                "performance_weights",
+                "init",
+            ],
+        )
+
+    async def async_step_performance_settings(
+        self, user_input=None
+    ) -> ConfigFlowResult:
+        errors = {}
+        if user_input is not None:
+            proposed = {**self.current_options, **serializable_options(user_input)}
+            settings = EvaluationSettings.from_options(proposed)
+            if (
+                settings.min_soc >= settings.max_soc
+                or settings.phase_margin_a >= settings.main_fuse_a
+                or settings.tariff_start >= settings.tariff_end
+                or settings.baseline_start == settings.baseline_end
+                or settings.capacity_kwh
+                * (settings.max_soc - settings.min_soc)
+                / 100
+                / settings.step_kwh
+                > 1000
+            ):
+                errors["base"] = "performance_settings_invalid"
+            else:
+                self.current_options.update(serializable_options(user_input))
+                return await self.async_step_performance()
+        return self.async_show_form(
+            step_id="performance_settings",
+            data_schema=performance_settings_schema(self.current_options),
+            errors=errors,
+        )
+
+    async def async_step_performance_sources(self, user_input=None) -> ConfigFlowResult:
+        if user_input is not None:
+            self.current_options.pop(PERFORMANCE_PREFIX + "phase_guard_entity", None)
+            self.current_options.update(user_input)
+            return await self.async_step_performance()
+        return self.async_show_form(
+            step_id="performance_sources",
+            data_schema=performance_sources_schema(self.current_options),
+        )
+
+    async def async_step_performance_weights(self, user_input=None) -> ConfigFlowResult:
+        errors = {}
+        if user_input is not None:
+            if sum(user_input.values()) <= 0:
+                errors["base"] = "performance_weights_invalid"
+            else:
+                self.current_options.update(user_input)
+                return await self.async_step_performance()
+        return self.async_show_form(
+            step_id="performance_weights",
+            data_schema=performance_weights_schema(self.current_options),
+            errors=errors,
         )
 
     async def async_step_done(

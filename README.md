@@ -196,6 +196,200 @@ conditions:
          and is_number(trigger.to_state.attributes.get('target_soc')) }}
 ```
 
+## Performance self-evaluation
+
+Performance evaluation is **always on** for every Energy Advisor entry; there is
+no enable switch. Review its settings under **Configure -> Performance evaluation
+-> Schedule and assumptions** and **Measured inputs and control attribution**,
+then choose **Done** to save changes. Evaluation **only observes**: it does not
+change any existing entity, battery/heater plan, automation, inverter limit or
+switch. Evaluation runs at **00:20 local time** by default,
+for the previous local calendar day. Missed evaluations are caught up after a
+restart (up to 30 days). Spring/autumn DST days contain 92/100 quarter-hours,
+not an assumed 96.
+
+### Inputs and settings
+
+All evaluation options have the `performance_` prefix and are separate from
+planner settings. Entity options use `performance_<role>_entity`:
+
+| Role | Default entity |
+|---|---|
+| `import` | `sensor.elmatare_cumulative_active_import` |
+| `export` | `sensor.elmatare_cumulative_active_export` |
+| `phase_1`, `phase_2`, `phase_3` | `sensor.elmatare_current_phase_1`, `_2`, `_3` |
+| `charge`, `discharge` | `sensor.batteries_total_charge`, `sensor.batteries_total_discharge` |
+| `soc` | `sensor.batteries_state_of_capacity` |
+| `battery_power` | `sensor.batteries_charge_discharge_power` |
+| `solar` | `sensor.solenergi` |
+| `load` | `sensor.beraknad_energianvandning` |
+| `heater_switch` | `switch.teknik_varmvatten_brytare` |
+| `heater_power` | `sensor.varmvatten_effekt` |
+| `heater_energy` | `sensor.varmvatten_energi` |
+| `heater_auto` | `input_boolean.auto_varmvatten` |
+| `charge_limit` | `number.batteries_maximum_charging_power` |
+| `discharge_limit` | `number.batteries_maximum_discharging_power` |
+
+Energy inputs must be cumulative Wh, kWh or MWh. **Battery energy counters are
+AC-side**; battery power is positive while charging and negative while
+discharging. House energy must include the heater and exclude battery charging;
+solar must exclude battery inverter output. Already-configured shared SoC,
+battery-power and heater-power entities prefill the corresponding defaults.
+Grid energy options do not replace the integration's existing grid **power**
+options.
+
+| Setting (after `performance_`) | Default / interpretation |
+|---|---|
+| `time` | `00:20:00` (evaluation is always on) |
+| `capacity_kwh`, `charge_kw`, `discharge_kw` | Existing battery hardware settings, otherwise 15 kWh / 5 kW / 5 kW |
+| `min_soc`, `max_soc` | Existing battery bounds, otherwise 5% / 100% |
+| `efficiency`, `step_kwh` | 0.90 round-trip efficiency; approximately 0.25-kWh stored-energy states |
+| `main_fuse_a`, `phase_margin_a` | 20 A; 2 A (warning threshold 18 A) |
+| `heating_threshold_w` | Heating when power is greater than 1190 W |
+| `heater_kw` | Existing heater rated power, otherwise 1.2 kW; verify this against the real heater |
+| `power_tolerance_w`, `soc_tolerance_pct` | 200 W deadband; SoC MAE of 10 percentage points gives zero SoC adherence credit |
+| `tariff_start`, `tariff_end`, `tariff_weekdays` | 06:00 inclusive to 20:00 exclusive; `[0,1,2,3,4]` (Monday=0) |
+| `baseline_start`, `baseline_end` | Fixed heater window 00:00–04:00; crossing midnight is supported |
+| `price_weight`, `battery_weight`, `heater_weight`, `control_weight` | 40 / 30 / 15 / 15; normalized to their sum |
+| `controller_automations` | Optional list of schedule-controller automation entities |
+| `phase_guard_automations`, `phase_guard_entity` | Optional guard automation entities / binary sensor (`on` means guarding) |
+
+Changing these values affects evaluation only. In particular, supplying default
+battery hardware here does not configure or enable battery planning.
+
+### Metrics and assumptions
+
+Prices are the integration's **actual import cost and export credit**, including
+fees/taxes, normalized to currency/kWh; no approximate spot-price formula is
+hard-coded. SEK installations report SEK; other configured currencies are kept.
+Let `I[t]`, `c[t]` and `r[t]` be imported kWh, import cost and export credit.
+
+| Metric | Definition |
+|---|---|
+| Price capture | Compare `sum(I*c)/sum(I)` with the duration-weighted average price. Timing savings are `sum(I)*average - sum(I*c)`. Savings percentage is unavailable if the reference cost is non-positive. |
+| Battery value | Discharge serving the house at avoided import price, plus battery export at credit, minus grid-charge cost and the credit forgone by charging from solar. Simultaneous solar/battery flows are allocations, not individually metered provenance. |
+| Spread and cycles | Battery value / discharged AC kWh. Equivalent full cycles use average stored-energy charge/discharge throughput divided by the configured usable SoC window. |
+| Efficiency estimate | `(discharged_AC + change_in_stored_energy * sqrt(configured_efficiency)) / charged_AC`. This is an inventory-corrected estimate, not a laboratory measurement; implausible values are flagged, not clamped. |
+| Hindsight benchmark | A separate pure-Python DP minimizes net grid cost using actual load, solar and prices, strict AC power/SoC limits, symmetric efficiency, and the same measured midnight start/end inventory. Optimum is on the discretized grid (which also includes both endpoints); it is not a continuous optimum. No scipy or other dependency is added. |
+| Battery capture | Actual battery value / optimal value. No meaningful positive optimum means not applicable. Ratios above 100% remain visible and are flagged; only score contributions are clipped. |
+| Baseline / daily savings | Remove battery flows, retain actual non-heater demand and solar, and run the same daily heater energy in the fixed baseline window at rated power. Daily savings = baseline net cost minus actual import cost net of export credit. An energy amount that cannot fit is flagged, not silently discarded. |
+| Adherence | Fraction of observed slots whose average signed battery power matches the mode within its direction/deadband and hardware limits. Being at the target/floor or having no net demand permits idle operation. Modes contain no watt setpoint, so exact commanded-power tracking is not asserted. End-slot SoC MAE uses the published target. |
+| Heater | Actual cost/kWh versus day average and the cheapest feasible slots for the same energy; required, scheduled, enabled and actively heating runtime; `runtime_capped`; pauses and overrides. |
+| Heater runs | Contiguous planned slots form a run, including pauses/resumes. Midnight–midnight energy accounting is separate from required/delivered runtime for **20:00–20:00 planning windows ending on that day**. A power drop while the switch stays on is a *probable* thermostat cut-out, not proof of tank temperature. |
+| Safety | Max current per phase; minutes above fuse-minus-margin and above the fuse; union of overloaded phase intervals so simultaneous overloads are not counted twice. Hourly statistics maxima can recover extrema, but not overload duration. |
+| Tariff peak | Highest clock-hour average grid import in the tariff window. Counterfactual subtracts grid-supplied battery charging in that same hour, not solar charging. |
+| Export loss | Battery exports matched once to higher-priced later imports at the SoC floor, prioritizing the highest later prices and respecting retained-energy capacity and discharge limits. It is a counterfactual estimate; do not add it to the overlapping battery hindsight gap. |
+| Control churn | Observed `number.set_value` requests to the configured inverter limits, actual limit-state changes, repeated requests and requests reversed within 15 minutes (including across midnight). A service request is **not proof** of a successful hardware write. |
+
+Production-planner heuristics (charge top-ups, sell margins/reserves, forecast-solar
+discount and terminal valuation) are deliberately absent from the physical
+hindsight optimum. The benchmark excludes wear; it measures the requested
+energy-cost value, not net economic return after battery replacement.
+
+The integration itself does not control hardware. A switch transition with
+automatic mode off, or a recorded user context, is counted as a manual override.
+Configured automation contexts distinguish controller and phase-guard changes;
+an active configured guard can also identify a pause. Other changes remain
+unattributed. Absence of attribution is never presented as proof of manual
+intervention, a phase-guard trip, or a full tank.
+
+### Score and statistics entities
+
+`sensor.energy_advisor_performance` is a measurement from 0 to 100. Its
+`yesterday`, `rolling_7_days`, `rolling_30_days`, `data_quality`, `evaluated_date`,
+`status` and `top_losses` attributes contain the report and the three largest
+identified costs/risks. Overlapping loss categories are not summed.
+The detailed `yesterday`/`data_quality` attributes remain available live and in
+integration storage, but are excluded from Recorder to avoid its attribute-size
+limit; the numeric states retain long-term statistics.
+
+The default score consists of:
+
+- **40% price capture:** 50 at the day-average cost, linearly rising to 100 at
+  the cheapest price or falling to 0 at the most expensive price; flat prices
+  are neutral. No imports means not applicable.
+- **30% battery:** capture ratio clipped to 0–100.
+- **15% heater:** 100 at the cheapest feasible same-energy schedule, 0 at the
+  most expensive, multiplied by required-runtime fulfilment. Probable thermostat
+  satisfaction avoids penalizing thermostat-limited runtime.
+- **15% control:** adherence 50% (equal direction/SoC contributions),
+  non-reverted request fraction 25%, and export-loss quality 25%. Export quality
+  is `100 * (1 - export_loss / abs(gross_battery_discharge_value))`, clipped to
+  0–100, with zero loss giving full credit.
+
+**One or more minutes above the main fuse caps the daily score at 50.**
+Genuinely inapplicable components are excluded and remaining weights normalized;
+missing required evidence is never treated as inapplicable or neutral.
+
+Separate numeric sensors keep long-term statistics:
+
+| Entity suffix after `sensor.energy_advisor_` | Unit / statistics |
+|---|---|
+| `daily_savings` | Currency (SEK), monetary daily total |
+| `battery_capture_ratio` | %, measurement |
+| `max_phase_current` | A, current measurement |
+| `tariff_window_peak` | kW, power measurement |
+| `export_loss` | Currency (SEK), monetary daily total |
+| `inverter_writes` | writes, daily total |
+
+Monetary/count totals carry explicit daily reset metadata; they are not
+`total_increasing` because corrections and savings can be negative. Seven-/30-day
+figures show included/excluded calendar days. Scored-day money, energy and counts
+are summed, ratios are recomputed from their denominators, scores are averaged,
+and peaks use maxima. Independently recoverable Recorder totals are also exposed
+for historical days that cannot be scored.
+
+### Recorder, retention and backfill
+
+Recorder reads and calculations run off the event loop. Reports and bounded
+observer evidence survive restarts in
+`.storage/energyadvisor.performance.<entry_id>`: 400 days of daily results and
+35 days of prices/plans/write evidence. Re-evaluating a date replaces that date,
+never adds another copy. Historical evaluations update stored reports and rolling
+figures without replacing yesterday's sensor values or backdating Recorder states.
+
+Recorder must include the input entities, price sensor, battery mode, heater
+schedule and heater diagnostics. Retain raw history for at least 31 days if you
+want detailed 30-day re-evaluation. Five-minute statistics can recover interval
+energy after counter resets; raw cumulative readings use bounded interpolation
+(positive-energy gaps over 45 minutes are rejected). Current/power/switch histories
+are interpreted as states persisting until changed or explicitly unavailable.
+Coverage measures valid intervals, not a heartbeat guarantee from the hardware.
+
+Coverage/source/resolution are reported per input. Below **90%** for a required
+input, or inadequate resolution for required scoring, gives
+`status: insufficient_data` and an unknown score. Some metrics need complete
+quarter-hour inputs and midnight endpoints, particularly the DP and fixed-energy
+baseline; partial metrics remain explicitly subject to the reported coverage.
+Unavailable write-capture history is not interpreted as zero historical writes.
+
+**Hourly long-term statistics cannot reconstruct a complete 15-minute day.**
+They can recover energy totals, current maxima and hourly import peaks, but not
+quarter-hour price capture, exact overload minutes, plan adherence, heater causes
+or inverter requests. Those metrics cannot honestly be backfilled after their
+evidence has been purged. Existing large schedule arrays are excluded from
+Recorder; the new observer retains the necessary evidence going forward without
+changing those existing sensors.
+
+Run an evaluation from **Developer Tools -> Actions**:
+
+```yaml
+action: energyadvisor.evaluate
+data:
+  date: "2026-11-27"
+  # entry_id: your_config_entry_id  # only needed with multiple loaded entries
+```
+
+Omit `date` for yesterday. The domain is **`energyadvisor`**, consistent with
+existing services, not `energy_advisor`. A service response returns the report;
+repeat once per date to backfill up to 30 days (or older dates while evidence
+exists). For 2026-11-27, compare `recorder_totals.import` with approximately
+**60.5 kWh**, `charge`/`discharge` with approximately **15 kWh each**, and
+`safety.max_phase_current_a` with approximately **22.5 A on L3**. These are
+installation sanity checks, not hard-coded expectations. Inspect data-quality
+flags before comparing costs or scores; a recovered maximum alone cannot
+establish that an overload lasted a minute.
+
 ## Usage
 - The integration adds the price sensor, the compact levels sensor, one battery charge mode sensor and its compact diagnostic sensor, one water-heater schedule binary sensor and its diagnostic sensor, one optional household Load forecast sensor, one optional Heating forecast sensor, one optional solar forecast sensor, and one service. The default entity ids for the first config entry are `sensor.energy_advisor_price`, `sensor.energy_advisor_compact_levels`, `sensor.energy_advisor_battery_charge_mode`, `sensor.energy_advisor_compact_battery_modes`, `binary_sensor.energy_advisor_waterheater`, `sensor.energy_advisor_water_heater_diagnostics`, `sensor.energy_advisor_load_forecast` when the household meter is configured, `sensor.energy_advisor_heating_forecast` when the heating power sensor and the weather entity are configured, and `sensor.energy_advisor_solar_forecast` when both solar forecast inputs are configured. Additional config entries receive numeric suffixes such as `sensor.energy_advisor_price_2`.
   - `sensor.energy_advisor_price` provides the current electricity price with all fees and taxes included, and a list of all known upcoming prices. (Nordpool gets the next day prices around 14:00 CET)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 import voluptuous as vol
 
@@ -111,6 +112,45 @@ SERVICE_DEBUG_SELECT_DATE_SCHEMA = vol.Schema(
         vol.Optional(ATTR_ENTITY_ID): cv.entity_id,
     }
 )
+
+
+@callback
+def async_setup_performance_service(hass: HomeAssistant) -> None:
+    """Evaluate one completed day without changing planner or equipment state."""
+    if hass.services.has_service(DOMAIN, "evaluate"):
+        return
+
+    async def evaluate(call: ServiceCall) -> ServiceResponse:
+        entry_id = call.data.get("entry_id")
+        matches = [
+            coordinator
+            for key, runtime in hass.data.get(DOMAIN, {}).items()
+            if (entry_id is None or entry_id == key)
+            and (coordinator := getattr(runtime, "performance_coordinator", None))
+            is not None
+        ]
+        if len(matches) != 1:
+            raise ServiceValidationError(
+                "Select an entry_id with loaded performance evaluation; specify entry_id if multiple entries are loaded."
+            )
+        day = call.data.get("date", dt_util.now().date() - timedelta(days=1))
+        try:
+            return await matches[0].async_evaluate(day)
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+
+    hass.services.async_register(
+        DOMAIN,
+        "evaluate",
+        evaluate,
+        schema=vol.Schema(
+            {
+                vol.Optional("date"): cv.date,
+                vol.Optional("entry_id"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
 
 
 def _resolve_levels_sensor(hass: HomeAssistant, entity_id: str | None) -> object:

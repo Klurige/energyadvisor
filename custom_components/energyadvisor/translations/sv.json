@@ -210,6 +210,10 @@
     }
   },
   "options": {
+    "error": {
+      "performance_settings_invalid": "Kontrollera SoC-gränser, fasmarginal, tidsfönster och jämförelsens storlek (högst 1000 steg).",
+      "performance_weights_invalid": "Minst en poängvikt måste vara positiv."
+    },
     "step": {
       "init": {
         "title": "Energy Advisor-inställningar",
@@ -219,6 +223,7 @@
           "battery_settings": "Batteri",
           "forecast_settings": "Prognoser och hushåll",
           "grid_metering": "Elnätsmätning",
+          "performance": "Prestandautvärdering",
           "done": "Klar"
         }
       },
@@ -230,6 +235,76 @@
           "grid_fees_and_credits": "Elnätsavgifter och intäkter",
           "taxes_and_vat": "Skatter och moms",
           "init": "Tillbaka"
+        }
+      },
+      "performance": {
+        "title": "Prestandautvärdering (endast observation)",
+        "menu_options": {
+          "performance_settings": "Tid och antaganden",
+          "performance_sources": "Mätvärden och styrningens ursprung",
+          "performance_weights": "Poängvikter",
+          "init": "Tillbaka"
+        }
+      },
+      "performance_settings": {
+        "title": "Utvärderingsinställningar",
+        "description": "Påverkar endast utvärderingen, aldrig befintliga sensorer eller styrning. Energimätare ska mäta på AC-sidan. Lokala timmar; veckodagar 0 (måndag) till 6 (söndag).",
+        "data": {
+          "performance_time": "Daglig utvärderingstid",
+          "performance_capacity_kwh": "Batterikapacitet (kWh)",
+          "performance_charge_kw": "Maximal laddningseffekt AC (kW)",
+          "performance_discharge_kw": "Maximal urladdningseffekt AC (kW)",
+          "performance_min_soc": "Lägsta SoC (%)",
+          "performance_max_soc": "Högsta SoC (%)",
+          "performance_efficiency": "Verkningsgrad för hel cykel (0–1)",
+          "performance_step_kwh": "SoC-steg för jämförelsen (kWh)",
+          "performance_main_fuse_a": "Huvudsäkring (A)",
+          "performance_phase_margin_a": "Fasmarginal (A)",
+          "performance_heating_threshold_w": "Beredaren värmer över (W)",
+          "performance_heater_kw": "Beredarens märkeffekt (kW)",
+          "performance_power_tolerance_w": "Tolerans för effektriktning (W)",
+          "performance_soc_tolerance_pct": "SoC-fel som ger noll följsamhetspoäng (%)",
+          "performance_tariff_start": "Effektfönstrets första timme",
+          "performance_tariff_end": "Effektfönstrets sluttimme (exklusiv)",
+          "performance_tariff_weekdays": "Veckodagar för effektavgift (0–6)",
+          "performance_baseline_start": "Fast beredarmönster: starttimme",
+          "performance_baseline_end": "Fast beredarmönster: sluttimme"
+        }
+      },
+      "performance_sources": {
+        "title": "Utvärderingens mätvärden",
+        "description": "Kumulativ energi i Wh/kWh/MWh; effekt i W/kW. Positiv batterieffekt betyder laddning. Okända orsaker till brytarändringar förblir okända utan belägg.",
+        "data": {
+          "performance_import_entity": "Importerad nätenergi",
+          "performance_export_entity": "Exporterad nätenergi",
+          "performance_phase_1_entity": "Ström fas 1",
+          "performance_phase_2_entity": "Ström fas 2",
+          "performance_phase_3_entity": "Ström fas 3",
+          "performance_charge_entity": "Batteriets laddningsenergi (AC)",
+          "performance_discharge_entity": "Batteriets urladdningsenergi (AC)",
+          "performance_soc_entity": "Batteriets SoC",
+          "performance_battery_power_entity": "Batterieffekt med tecken",
+          "performance_solar_entity": "Solenergi",
+          "performance_load_entity": "Husets energi (inklusive beredare, utan batteri)",
+          "performance_heater_switch_entity": "Beredarens faktiska brytare",
+          "performance_heater_power_entity": "Beredarens effekt",
+          "performance_heater_energy_entity": "Beredarens energi",
+          "performance_heater_auto_entity": "Beredarens automatiska läge",
+          "performance_charge_limit_entity": "Växelriktarens laddningsgräns",
+          "performance_discharge_limit_entity": "Växelriktarens urladdningsgräns",
+          "performance_controller_automations": "Schemaautomationer (valfritt)",
+          "performance_phase_guard_automations": "Fasvaktsautomationer (valfritt)",
+          "performance_phase_guard_entity": "Aktiv fasvakt (valfritt)"
+        }
+      },
+      "performance_weights": {
+        "title": "Poängvikter",
+        "description": "Vikterna normaliseras och summan måste vara positiv. Saknade nödvändiga data ger aldrig neutrala poäng.",
+        "data": {
+          "performance_price_weight": "Prisutnyttjande",
+          "performance_battery_weight": "Batteriutnyttjande",
+          "performance_heater_weight": "Varmvattenberedare",
+          "performance_control_weight": "Styrkvalitet"
         }
       },
       "battery_settings": {
@@ -451,8 +526,21 @@
       "description": "Skatteunderlaget är alltid aktiverat, men kan inte tillgodoräkna energi förrän fyra olika delade effektsensorer har konfigurerats och eventuella tidigare sensorkonflikter har granskats. Befintlig bokföring finns kvar. Kontrollera import/export under Elnätsmätning, verklig soleffekt utan batteriurladdning under Solprognos och batterieffekt med tecken under Batterihårdvara. Batterieffekten ska vara positiv vid laddning och negativ vid urladdning. Välj Klar för att spara."
     }
   },
+  "services": {
+    "evaluate": {
+      "name": "Utvärdera prestanda",
+      "description": "Utvärdera en avslutad lokal kalenderdag utan att ändra planer eller utrustning."
+    }
+  },
   "entity": {
     "sensor": {
+      "performance": { "name": "Prestanda" },
+      "daily_savings": { "name": "Daglig besparing" },
+      "battery_capture_ratio": { "name": "Batteriets utnyttjandegrad" },
+      "max_phase_current": { "name": "Högsta fasström" },
+      "tariff_window_peak": { "name": "Effekttopp i avgiftsfönstret" },
+      "export_loss": { "name": "Exportförlust" },
+      "inverter_writes": { "name": "Skrivningar till växelriktaren" },
       "grid_resale": {
         "name": "Återexporterad nätenergi"
       },

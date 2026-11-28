@@ -268,6 +268,10 @@ async def test_sensor_setup_in_debug_mode_uses_debug_coordinator() -> None:
             "custom_components.energyadvisor.sensor.GridResaleCoordinator",
             autospec=True,
         ),
+        patch(
+            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
     ):
         await sensor_async_setup_entry(hass, entry, add_entities)
 
@@ -319,6 +323,10 @@ async def test_sensor_setup_without_debug_still_uses_nordpool() -> None:
         patch(
             "custom_components.energyadvisor.sensor.GridResaleCoordinator",
             autospec=True,
+        ),
+        patch(
+            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
+            new_callable=AsyncMock,
         ),
     ):
         await sensor_async_setup_entry(hass, entry, MagicMock())
@@ -372,6 +380,10 @@ async def test_sensor_registration_does_not_wait_for_household_history() -> None
             patch(
                 "custom_components.energyadvisor.sensor.GridResaleCoordinator",
                 autospec=True,
+            ),
+            patch(
+                "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
+                new_callable=AsyncMock,
             ),
             patch(f"{module}.async_track_time_change", return_value=lambda: None),
             patch(f"{module}.async_track_time_interval", return_value=lambda: None),

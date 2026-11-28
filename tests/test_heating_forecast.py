@@ -416,6 +416,10 @@ async def test_sensor_platform_creates_heating_sensor_when_configured(options, c
             autospec=True,
         ),
         patch(
+            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
+        patch(
             "custom_components.energyadvisor.sensor.HeatingForecastCoordinator",
             return_value=coordinator,
         ),

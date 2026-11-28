@@ -1,3 +1,15 @@
+evaluate:
+    description: Evaluate a completed local calendar day from Recorder and retained observer evidence. Does not change equipment or plans.
+    fields:
+        date:
+            description: Defaults to yesterday in the Home Assistant time zone. Re-run once per date to backfill.
+            example: "2026-11-27"
+            selector:
+                date:
+        entry_id:
+            description: Required when multiple Energy Advisor entries are loaded.
+            selector:
+                text:
 export_grid_resale:
     description: Export the complete grid resale database to a private CSV snapshot. Returns a path and an authenticated download URL.
     fields:

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .coordinators.performance_coordinator import PerformanceCoordinator
     from .coordinators.grid_resale_coordinator import GridResaleCoordinator
     from .sensor.compactlevels import CompactLevelsSensor
     from .sensor.price import PriceSensor
@@ -40,3 +41,4 @@ class EnergyAdvisorRuntimeData:
     debug_coordinator: ElprisDebugCoordinator | None = None
     water_heater_sensor: WaterHeaterScheduleSensor | None = None
     grid_resale_coordinator: GridResaleCoordinator | None = None
+    performance_coordinator: PerformanceCoordinator | None = None

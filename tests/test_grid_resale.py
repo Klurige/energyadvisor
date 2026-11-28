@@ -868,6 +868,10 @@ async def test_platform_always_creates_resale_sensor(enabled):
             "custom_components.energyadvisor.sensor.GridResaleCoordinator",
             autospec=True,
         ) as coordinator,
+        patch(
+            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
     ):
         await async_setup_entry(hass, entry, add_entities)
     coordinator.assert_called_once_with(hass, entry)

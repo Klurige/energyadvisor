@@ -17,6 +17,7 @@ from .services import (
     async_setup_debug_services,
     async_setup_services,
     async_setup_resale_services,
+    async_setup_performance_service,
 )
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
@@ -163,6 +164,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     async_setup_services(hass)
     async_setup_resale_services(hass)
+    async_setup_performance_service(hass)
     if "energyadvisor_grid_resale_http" not in hass.data:
         hass.http.register_view(GridResaleExportView(hass))
         hass.data["energyadvisor_grid_resale_http"] = True
@@ -193,6 +195,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if result:
         runtime_data = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         resale = getattr(runtime_data, "grid_resale_coordinator", None)
+        performance = getattr(runtime_data, "performance_coordinator", None)
+        if performance is not None:
+            await performance.async_shutdown()
         if resale is not None:
             await resale.async_shutdown()
         remaining = hass.data.get(DOMAIN, {})
@@ -200,6 +205,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, "get_levels")
             hass.services.async_remove(DOMAIN, "export_grid_resale")
             hass.services.async_remove(DOMAIN, "import_grid_resale_history")
+            hass.services.async_remove(DOMAIN, "evaluate")
         if getattr(runtime_data, "debug_coordinator", None) is not None and not any(
             getattr(data, "debug_coordinator", None) is not None
             for data in remaining.values()
