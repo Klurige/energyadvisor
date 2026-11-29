@@ -344,15 +344,15 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         await asyncio.sleep(30)
         yesterday = dt_util.now().date() - timedelta(days=1)
         results = self._state["results"]
-        latest = max(results, default=yesterday.isoformat())
-        first = max(date.fromisoformat(latest), yesterday - timedelta(days=29))
-        missing = [
-            first + timedelta(days=i) for i in range((yesterday - first).days + 1)
-        ]
-        for day in reversed(missing):
+        for offset in range(30):
             if self._stopping:
                 return
-            await self._scheduled_evaluate(day)
+            day = yesterday - timedelta(days=offset)
+            if (
+                day == yesterday
+                or results.get(day.isoformat(), {}).get("status") != "ok"
+            ):
+                await self._scheduled_evaluate(day)
 
     def _publish(self) -> None:
         yesterday = dt_util.now().date() - timedelta(days=1)

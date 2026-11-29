@@ -1,7 +1,7 @@
 """Performance accounting, physical benchmark and evidence reconstruction."""
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import logging
 from pathlib import Path
 import subprocess
@@ -723,6 +723,7 @@ def test_performance_sensor_exposes_overall_score_and_keeps_details_in_attribute
     score,
 ):
     from homeassistant.components.sensor import SensorStateClass
+    from homeassistant.helpers.entity import EntityCategory
     from custom_components.energyadvisor.sensor.performance import (
         PerformanceSensor,
     )
@@ -733,6 +734,7 @@ def test_performance_sensor_exposes_overall_score_and_keeps_details_in_attribute
     report["battery"]["round_trip_efficiency_pct"] = 89.0
     if score is None:
         report["status"] = "insufficient_data"
+        report["missing_required"] = ["write_capture"]
     coordinator = MagicMock()
     coordinator.data = {
         "yesterday": report,
@@ -743,12 +745,14 @@ def test_performance_sensor_exposes_overall_score_and_keeps_details_in_attribute
     sensor = PerformanceSensor(coordinator, entry, {})
     assert sensor.native_value == score
     assert sensor.state_class == SensorStateClass.MEASUREMENT
+    assert sensor.entity_category == EntityCategory.DIAGNOSTIC
     assert sensor.native_unit_of_measurement == "%"
     assert sensor.entity_id == "sensor.energy_advisor_performance"
     assert sensor.unique_id == "test_performance"
     attributes = sensor.extra_state_attributes
     assert attributes["yesterday"] == report
     assert attributes["status"] == report["status"]
+    assert attributes["missing_required"] == report["missing_required"]
     assert attributes["rolling_7_days"] == coordinator.data["rolling_7_days"]
     assert attributes["rolling_30_days"] == coordinator.data["rolling_30_days"]
 
@@ -760,6 +764,82 @@ def test_performance_sensor_before_first_evaluation():
     sensor = PerformanceSensor(coordinator, SimpleNamespace(unique_id="test"), {})
     assert sensor.native_value is None
     assert sensor.extra_state_attributes["status"] == "not_evaluated"
+    assert sensor.extra_state_attributes["missing_required"] == []
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.asyncio
+async def test_startup_backfills_missing_and_incomplete_days_newest_first(
+    hass, freezer, existing
+):
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    freezer.move_to("2026-11-29T12:00:00+00:00")
+    yesterday = date(2026, 11, 28)
+    coordinator = PerformanceCoordinator(
+        hass,
+        SimpleNamespace(options={}, entry_id="test"),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+    )
+    if existing:
+        coordinator._state["results"] = {
+            # Yesterday must be refreshed even if an earlier run succeeded.
+            yesterday.isoformat(): {"status": "ok"},
+            (yesterday - timedelta(days=1)).isoformat(): {"status": "ok"},
+            (yesterday - timedelta(days=2)).isoformat(): {
+                "status": "insufficient_data"
+            },
+            # Reports outside the rolling window remain untouched.
+            (yesterday - timedelta(days=30)).isoformat(): {"status": "ok"},
+        }
+    coordinator._scheduled_evaluate = AsyncMock()
+    with patch(
+        "custom_components.energyadvisor.coordinators.performance_coordinator.asyncio.sleep",
+        new_callable=AsyncMock,
+    ) as sleep:
+        await coordinator._catch_up()
+    sleep.assert_awaited_once_with(30)
+    assert [
+        call.args[0] for call in coordinator._scheduled_evaluate.await_args_list
+    ] == [
+        yesterday - timedelta(days=offset)
+        for offset in range(30)
+        if not existing or offset != 1
+    ]
+    await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_backfill_stops_between_days_when_unloading(hass):
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    coordinator = PerformanceCoordinator(
+        hass,
+        SimpleNamespace(options={}, entry_id="test"),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+    )
+
+    async def stop_after_first(_day):
+        coordinator._stopping = True
+
+    coordinator._scheduled_evaluate = AsyncMock(side_effect=stop_after_first)
+    with patch(
+        "custom_components.energyadvisor.coordinators.performance_coordinator.asyncio.sleep",
+        new_callable=AsyncMock,
+    ):
+        await coordinator._catch_up()
+    coordinator._scheduled_evaluate.assert_awaited_once()
+    await coordinator.async_shutdown()
 
 
 @pytest.mark.asyncio

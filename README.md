@@ -204,8 +204,11 @@ no enable switch. Review its settings under **Configure -> Performance evaluatio
 then choose **Done** to save changes. Evaluation **only observes**: it does not
 change any existing entity, battery/heater plan, automation, inverter limit or
 switch. Evaluation runs at **00:20 local time** by default,
-for the previous local calendar day. Missed evaluations are caught up after a
-restart (up to 30 days). Spring/autumn DST days contain 92/100 quarter-hours,
+for the previous local calendar day. About 30 seconds after startup, evaluation
+checks the last 30 completed days, newest first, including on a fresh install.
+Missing or insufficient-data reports are backfilled from Recorder; yesterday is
+always refreshed, while older successful reports are retained.
+Spring/autumn DST days contain 92/100 quarter-hours,
 not an assumed 96.
 
 ### Inputs and settings
@@ -298,10 +301,11 @@ intervention, a phase-guard trip, or a full tank.
 Evaluation exposes **one sensor**, `sensor.energy_advisor_performance`, named
 **Overall energy-use efficiency**. Its state is an overall 0–100 score, displayed
 as a percentage, combining price capture, battery value, water heating and control
-quality. It is **not the battery's round-trip efficiency** or a physical
+quality. It is a **diagnostic entity**. It is **not the battery's round-trip efficiency** or a physical
 energy-conversion efficiency measurement. Its
 `yesterday`, `rolling_7_days`, `rolling_30_days`, `data_quality`, `evaluated_date`,
-`status` and `top_losses` attributes contain the report and the three largest
+`status`, `missing_required` and `top_losses` attributes contain the report,
+missing-score reasons and the three largest
 identified costs/risks. Overlapping loss categories are not summed.
 The detailed `yesterday`/`data_quality` attributes remain available live and in
 integration storage, but are excluded from Recorder to avoid its attribute-size
@@ -336,6 +340,18 @@ and peaks use maxima. Independently recoverable Recorder totals are also exposed
 for historical days that cannot be scored.
 
 ### Recorder, retention and backfill
+
+The sensor is initially unknown (`status: not_evaluated`) until startup evaluation
+finishes. It remains unknown with `status: insufficient_data` when required
+evidence is missing; inspect `missing_required` and `data_quality` for the exact
+inputs. Historical energy/current totals can still appear in the report and
+rolling attributes even when a day cannot be scored. Backfill cannot recover
+unrecorded service calls or excluded plan attributes, and hourly totals cannot
+replace quarter-hour evidence. In particular, observed inverter-write coverage
+requires the observer to have run for at least 90% of the evaluated day.
+With all required inputs recorded, expect the first overall score at **00:20
+after the first complete monitored day**, not necessarily the morning after
+installation. Restarting or backfilling does not bypass the quality checks.
 
 Recorder reads and calculations run off the event loop. Reports and bounded
 observer evidence survive restarts in

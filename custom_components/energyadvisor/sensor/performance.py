@@ -7,6 +7,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from ..const import build_sensor_unique_id
@@ -17,6 +18,7 @@ DESCRIPTION = SensorEntityDescription(
     translation_key="performance",
     native_unit_of_measurement="%",
     state_class=SensorStateClass.MEASUREMENT,
+    entity_category=EntityCategory.DIAGNOSTIC,
     icon="mdi:gauge",
 )
 
@@ -47,6 +49,7 @@ class PerformanceSensor(CoordinatorEntity[PerformanceCoordinator], SensorEntity)
         return {
             "evaluated_date": report["date"] if report else None,
             "status": report["status"] if report else "not_evaluated",
+            "missing_required": report.get("missing_required", []) if report else [],
             "yesterday": report,
             "rolling_7_days": data.get("rolling_7_days"),
             "rolling_30_days": data.get("rolling_30_days"),
