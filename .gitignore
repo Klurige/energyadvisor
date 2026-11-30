@@ -25,3 +25,5 @@ venv
 .venv/
 pip_freeze_local.txt
 dev_secrets.txttoken.txt
+token.txt
+dev_secrets.txt

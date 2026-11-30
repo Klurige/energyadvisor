@@ -173,13 +173,13 @@
         "data": {
           "water_heater_power_entity": "Water heater power sensor",
           "water_heater_power_w": "Water heater rated power",
-          "water_heater_max_hours": "Water heater worst-case refill hours",
+          "water_heater_max_hours": "Water heater initial refill hours",
           "bathroom_humidity_entity": "Bathroom humidity sensor"
         },
         "data_description": {
           "water_heater_power_entity": "Sensor reporting current water-heater power, used to track reheating after hot-water use.",
           "water_heater_power_w": "Approximate full-power draw of the water heater in watts.",
-          "water_heater_max_hours": "Worst-case refill time after heavy hot-water use.",
+          "water_heater_max_hours": "Starting refill time and safety limit in hours. The limit can increase after enough completed heating cycles.",
           "bathroom_humidity_entity": "Bathroom humidity sensor used to detect shower events."
         }
       },
@@ -492,13 +492,13 @@
         "data": {
           "water_heater_power_entity": "Water heater power sensor",
           "water_heater_power_w": "Water heater rated power",
-          "water_heater_max_hours": "Water heater worst-case refill hours",
+          "water_heater_max_hours": "Water heater initial refill hours",
           "bathroom_humidity_entity": "Bathroom humidity sensor"
         },
         "data_description": {
           "water_heater_power_entity": "Sensor reporting current water-heater power, used to track reheating after hot-water use.",
           "water_heater_power_w": "Approximate full-power draw of the water heater in watts.",
-          "water_heater_max_hours": "Worst-case refill time after heavy hot-water use.",
+          "water_heater_max_hours": "Starting refill time and safety limit in hours. The limit can increase after enough completed heating cycles.",
           "bathroom_humidity_entity": "Bathroom humidity sensor used to detect shower events."
         }
       },

@@ -17,9 +17,9 @@ hours and keeps that plan fixed. Its state is `on` during a planned slot and
 | Option | Key | Used for |
 |---|---|---|
 | Water heater power sensor | `water_heater_power_entity` | Learning how long the heater runs each day |
-| Bathroom humidity sensor | `bathroom_humidity_entity` | A day where humidity reaches 100 % is a shower day |
-| Water heater rated power (W) | `water_heater_power_w` | Expected cost of the plan |
-| Worst-case refill hours | `water_heater_max_hours` | The most runtime planned per day |
+| Bathroom humidity sensor | `bathroom_humidity_entity` | Detects sustained humidity rises associated with showers |
+| Water heater rated power (W) | `water_heater_power_w` | Starting value for expected plan cost until a positive power reading is observed |
+| Initial refill hours | `water_heater_max_hours` | Starting runtime estimate and safety cap |
 | Water heater active sensor (optional) | `water_heater_active_entity` | Refreshes the state when the heater switches |
 
 All four required options must be set and both sensors must have a value;
@@ -40,29 +40,60 @@ slot, at full precision).
   so new prices or a restart never make the heater run twice. A plan that
   selected nothing because no prices were known is retried every 5 minutes.
 - **Selection:** the required runtime is rounded up to whole 15-minute slots,
-  capped at `water_heater_max_hours`, and the cheapest slots in the window are
+  capped at the effective safety limit, and the cheapest slots in the window are
   chosen. `plan_incomplete_reason` is `runtime_capped` when the cap applied and
   `insufficient_slots` when there were not enough prices.
+- **Power:** the highest positive finite power reading in watts replaces the
+  configured starting value for the expected cost of future plans, even when
+  it is lower than the configured value. The peak survives sample expiry and
+  restarts, and resets if the configured power sensor changes. The current
+  plan remains fixed. A positive standby reading can temporarily be the peak
+  until the heater runs; a spurious high reading can permanently inflate it.
 
 ---
 
 ## Learning the runtime
 
-1. **Power samples.** Every change of the power sensor (and a reading every 5
-   minutes) is kept for 32 days.
+1. **Samples.** Every change of the power and humidity sensors (and a reading
+   every 5 minutes) is kept for 32 days. Unavailable readings and gaps are
+   recorded as missing rather than interpreted as no shower.
 2. **Thresholds.** The power values are split into "heating" and "not heating"
    with a 40-bin histogram and Otsu's method. Without enough samples or a clear
-   split, `threshold_confidence` explains why, and no day is learned.
-3. **Daily runtime.** For each of the last 30 days the hours spent heating are
-   counted. A day is skipped when a gap between samples is longer than 45
-   minutes or less than 90 % of the day is covered.
-4. **Estimate.** The 95th percentile of the runtimes of matching days is used.
-   Days are matched on the first level with at least 10 days: same weekday and
-   same shower category, same weekday, other weekdays with the same category,
-   all days. With fewer than 10 days the default of 4 hours is used; from 10 to
-   20 days the default and the learned value are blended.
-5. **Max hours check.** `max_hours_adequacy` becomes `insufficient` when at
+   split, `threshold_confidence` explains why, and no window is learned.
+3. **Showers.** A rise of at least 10 percentage points over the lowest humidity
+   of the past hour, sustained for 5 minutes, indicates a shower. At least
+   30 minutes of baseline history are required, with a one-hour cooldown.
+   Windows with less than 90% sensor coverage or a gap over 45 minutes are
+   classified as unknown, not no-shower. A no-shower classification also
+   requires a usable baseline throughout the window.
+4. **Window runtime.** The last 30 local 20:00-to-20:00 windows are examined.
+   A window must have adequate power and humidity coverage and a completed
+   heating cycle. Completion is inferred from power falling below the
+   non-heating threshold and remaining there for at least 5 minutes while the
+   recorded recommendation remains on. A cutoff at a scheduled boundary or
+   an unobserved schedule cannot demonstrate completion, so the window is
+   excluded. This is a heuristic: an external power interruption during an ON
+   slot may look like a thermostat stop.
+5. **Estimate.** Separate shower and no-shower models use the 95th percentile
+   of complete windows: same weekday and category if at least 10 are available,
+   otherwise all weekdays of the same category. Below 10 windows the configured
+   initial hours are used; between 10 and 20, the initial and learned values
+   are blended. Because showers can occur after the fixed plan is made, the
+   larger of the two category estimates is used. Sparse data for either
+   category therefore keeps the initial runtime as a conservative fallback.
+6. **Safety limit.** The configured initial hours remain the limit until the
+   selected category has 20 complete windows. The limit can then increase to
+   its learned estimate rounded up to a quarter hour, never above 24 hours
+   unless the configured limit itself is higher. It never falls below the
+   configured limit. If heating is always cut off before it completes, there
+   is no evidence for raising the limit automatically; review the setting
+   and the exclusion diagnostics.
+7. **Max hours check.** `max_hours_adequacy` becomes `insufficient` when at
    least 3 of 10 or more valid days needed more than `water_heater_max_hours`.
+
+Shower detection does not directly measure hot-water use, and an event after a
+plan is made does not change that fixed plan. The larger estimate is a
+precaution, not a guarantee of hot water after an unusually heavy shower.
 
 ---
 
@@ -73,10 +104,10 @@ slot, at full precision).
   with the number of samples. Only the slot selection runs on the event loop.
 - Samples are kept in time order, so dropping old ones costs nothing per new
   sample.
-- Samples are saved in `.storage/energyadvisor.water_heater_samples.<entry_id>`,
+- Samples, the lifetime power peak and the recent ON-slot history are saved in `.storage/energyadvisor.water_heater_samples.<entry_id>`,
   at most every 10 minutes and when Home Assistant stops. Older versions kept
   them in the restore state; they are moved to the store on the first start.
-- The plan, the daily humidity maxima and the daily observations are kept in
+- The current plan and window observations are kept in
   the restore state.
 
 ## Graph

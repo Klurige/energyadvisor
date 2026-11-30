@@ -132,10 +132,10 @@ All of these are optional sensors. Only `power_meter_consumption` enables a feat
 | `weather_entity` | Weather entity with temperature and wind forecast. Together with `central_heating_power_entity` it creates the Heating forecast sensor | `weather.home` | In use (heating forecast) |
 | `wind_speed_entity` | Wind speed sensor; used to learn how wind increases the heating need | `sensor.wind_speed` | In use (heating forecast) |
 | `water_heater_power_entity` | Water heater power sensor; its measured power is subtracted from the meter, and the water-heater schedule learns the heater's runtime from it | `sensor.water_heater_power` | In use (load forecast, water-heater schedule) |
-| `water_heater_power_w`     | Water heater rated power in W; fallback for the load forecast when the power sensor has no history, and used for the schedule's expected cost | `3500` | In use (load forecast fallback, water-heater schedule) |
+| `water_heater_power_w`     | Water heater power in W; load forecast fallback and starting value for the schedule's expected cost until a positive power reading is observed | `3500` | In use (load forecast fallback, water-heater schedule) |
 | `water_heater_active_entity` | Water heater active sensor; used with the rated power as fallback | `binary_sensor.water_heater_active` | In use (fallback) |
-| `water_heater_max_hours`   | Worst-case water heater refill time in hours; the most the schedule plans per day | `4` | In use (water-heater schedule) |
-| `bathroom_humidity_entity` | Bathroom humidity sensor; a day that reaches 100 % counts as a shower day | `sensor.bathroom_humidity` | In use (water-heater schedule; the household forecast only records its history) |
+| `water_heater_max_hours`   | Initial refill time in hours and starting safety limit; the limit can increase with enough completed-cycle evidence | `4` | In use (water-heater schedule) |
+| `bathroom_humidity_entity` | Bathroom humidity sensor; a sustained rise can indicate a shower | `sensor.bathroom_humidity` | In use (water-heater schedule; the household forecast only records its history) |
 | `central_heating_power_entity` | Central heating power or energy sensor; its measured power is subtracted from the meter, and the heating forecast learns from it | `sensor.central_heating_power` | In use (load forecast, heating forecast) |
 | `central_heating_power_w`  | Central heating rated power in W; fallback when the power sensor has no history, and the heating forecast's cold-start fallback | `2200` | In use (fallback) |
 | `central_heating_active_entity` | Central heating active sensor; used with the rated power as fallback | `binary_sensor.central_heating_active` | In use (fallback) |
@@ -633,10 +633,13 @@ See [docs/heatingforecast.md](docs/heatingforecast.md) for the model, the inputs
 - **Description:** Fixed plan generated once per day at local 20:00 for the next 24 hours (to next 20:00), minimizing expected electricity cost from valid 15-minute price slots. When there is no plan for the current window (first start, or Home Assistant was not running at 20:00), a plan for the time left in the window is made right away. A plan that found no prices is retried every 5 minutes; a plan with slots is never changed before the window ends.
 - **State:** `on` if now falls in a planned ON slot, otherwise `off`.
 - **Required config:** `water_heater_power_entity`, `bathroom_humidity_entity`, `water_heater_power_w` (rated power), `water_heater_max_hours`.
-- **Learning model:** Two weekday-aware runtime models (`no_shower`/`shower`), 30-day rolling window, 95th percentile (nearest-rank), sparse fallback hierarchy, default/blended/learned sample handling (default below 10 samples, blend 10-20, learned at 20+).
+- **Learning model:** Separate shower/no-shower models use the 95th percentile of complete 20:00-to-20:00 windows over 30 days. The configured initial hours are used below 10 matching windows, blended from 10 to 20, and replaced by the learned estimate at 20. The larger category estimate is used because showers can occur after planning.
+- **Shower detection:** A humidity rise of at least 10 percentage points over a one-hour baseline, sustained for 5 minutes. Missing or poorly covered humidity is unknown, not no-shower.
+- **Safety:** A completed cycle is inferred when power remains low for at least 5 minutes during a recommended ON period. Truncated or poorly covered windows do not train the model. The initial safety limit can rise after 20 complete matching windows, up to 24 hours unless configured higher. An external interruption during an ON period can resemble a thermostat stop.
+- **Power learning:** The highest positive finite power reading in watts replaces the configured power for future plan cost estimates, even if lower. It persists across restarts and resets when the power sensor changes. Positive standby readings and unusually high spikes can skew the peak.
 - **Threshold detection:** Deterministic histogram+Otsu split over the rolling window power distribution; non-heating and active-heating thresholds are derived from cluster means with hysteresis. If confidence is insufficient (samples, cluster balance, or separation), affected observations are excluded and diagnostics expose the reason.
-- **Observation quality:** Max gap 45 minutes and min daily coverage 90%; invalid/incomplete days are excluded and counted diagnostically.
-- **Storage:** Power samples for the learning window are kept in `.storage/energyadvisor.water_heater_samples.<entry_id>` and written at most every 10 minutes and on shutdown. The plan, humidity maxima and daily observations are kept in the restore state.
+- **Observation quality:** Max gap 45 minutes and min coverage 90% for each sensor; invalid/incomplete windows are excluded and counted diagnostically.
+- **Storage:** Power and humidity samples, recent ON-slot history and the lifetime power peak are kept in `.storage/energyadvisor.water_heater_samples.<entry_id>` and written at most every 10 minutes and on shutdown. The current plan and window observations are kept in the restore state.
 - **Future improvements (not implemented):** solar-production forecasts, weather adjustments, seasonal models, advanced occupancy prediction, and Saturday afternoon replenishment planning.
 
 ### `sensor.energy_advisor_water_heater_diagnostics`
@@ -650,12 +653,16 @@ See [docs/heatingforecast.md](docs/heatingforecast.md) for the model, the inputs
 | `required_runtime_hours` | Estimated runtime demand used to create the plan. |
 | `required_slot_count` | Number of price slots required for the runtime estimate. |
 | `selected_runtime_category` | Learning category used, such as `shower` or `no_shower`. |
-| `shower_detected_today` | Whether a shower was detected for today's plan. |
+| `shower_detected_today` | Whether a shower was detected in the previous completed planning window. |
 | `total_expected_schedule_cost` | Expected electricity cost of the selected schedule. |
+| `learned_peak_power_w` | Highest positive power reading in watts, or `null` before one is observed. |
+| `effective_power_w` | Learned peak or configured starting power, used for future plan costs. |
 | `historical_sample_count` | Number of historical runtime samples used by the estimate. |
 | `runtime_percentile` | Runtime percentile used for the demand estimate. |
 | `last_calculation_time` | Local time of the latest planning calculation. |
-| `runtime_capped` | Whether the requested runtime was capped by the configured maximum. |
+| `runtime_capped` | Whether the requested runtime was capped by the effective safety limit. |
+| `effective_max_hours` | Safety limit used for the current plan, including any learned increase. |
+| `previous_window_shower_category` | Shower classification of the last completed window: `shower`, `no_shower`, or `unknown`. |
 | `max_hours_adequacy` | Evidence-based assessment of the configured maximum runtime. |
 | `plan_status` | `complete` or `incomplete`. |
 | `plan_incomplete_reason` | Reason the plan could not meet runtime demand, if any. |

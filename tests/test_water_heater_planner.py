@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from custom_components.energyadvisor.water_heater_planner import (
     DailyObservation,
+    HeatingWindow,
     build_daily_observation,
     build_daily_observations,
     build_schedule_plan,
+    build_window_observation,
+    build_window_observations,
+    classify_humidity,
     compute_max_hours_adequacy,
     derive_thresholds,
     estimate_runtime,
+    planning_window_start,
 )
 
 TZ = ZoneInfo("Europe/Stockholm")
@@ -210,3 +215,215 @@ def test_schedule_plan_made_mid_window_skips_ended_slots() -> None:
         window_start + timedelta(hours=2, minutes=15),
     ]
     assert plan.complete is True
+
+
+def _window_samples(start, *, shower=False, cutoff=False):
+    power = []
+    humidity = [(start - timedelta(minutes=30 - 5 * index), 50.0) for index in range(6)]
+    for index in range(289):
+        ts = start + timedelta(minutes=5 * index)
+        power.append((ts, 1800.0 if 24 <= index < (60 if cutoff else 48) else 0.0))
+        humidity.append((ts, 65.0 if shower and 36 <= index < 39 else 50.0))
+    return power, humidity
+
+
+def test_humidity_requires_sustained_rise_and_coverage() -> None:
+    start = datetime(2026, 1, 1, 20, tzinfo=TZ)
+    end = start + timedelta(days=1)
+    _, humidity = _window_samples(start, shower=True)
+
+    assert classify_humidity(humidity, start, end) == "shower"
+    one_spike = [
+        (ts, 65.0 if ts == start + timedelta(hours=3) else 50.0) for ts, _ in humidity
+    ]
+    assert classify_humidity(one_spike, start, end) == "no_shower"
+    missing = [
+        (
+            ts,
+            (
+                -1.0
+                if start + timedelta(hours=7) <= ts < start + timedelta(hours=11)
+                else value
+            ),
+        )
+        for ts, value in humidity
+    ]
+    assert classify_humidity(missing, start, end) == "unknown"
+    assert classify_humidity(humidity[:10], start, end) == "unknown"
+    hour_missing = [
+        (
+            ts,
+            (
+                -1.0
+                if start + timedelta(hours=7) <= ts < start + timedelta(hours=8)
+                else value
+            ),
+        )
+        for ts, value in humidity
+    ]
+    assert classify_humidity(hour_missing, start, end) == "unknown"
+
+
+def test_window_learning_excludes_cutoffs_and_unknown_humidity() -> None:
+    start = datetime(2026, 1, 1, 20, tzinfo=TZ)
+    end = start + timedelta(days=1)
+    thresholds = derive_thresholds([0.0] * 500 + [1800.0] * 500)
+    window = HeatingWindow(
+        start, end, ((start + timedelta(hours=2), start + timedelta(hours=5)),)
+    )
+    power, humidity = _window_samples(start, shower=True)
+    observation = build_window_observation(
+        window=window,
+        power_samples=power,
+        humidity_samples=humidity,
+        thresholds=thresholds,
+    )
+    assert observation.valid
+    assert observation.category == "shower"
+    assert observation.day == start.date()
+    assert observation.runtime_hours == 2.0
+
+    cut_off, _ = _window_samples(start, cutoff=True)
+    interrupted = build_window_observation(
+        window=window,
+        power_samples=cut_off,
+        humidity_samples=humidity,
+        thresholds=thresholds,
+    )
+    assert not interrupted.valid
+    assert interrupted.excluded_reason == "incomplete_heating_cycle"
+
+    later_cutoff = [
+        (
+            ts,
+            (
+                1800.0
+                if start + timedelta(hours=5) <= ts < start + timedelta(hours=6)
+                else value
+            ),
+        )
+        for ts, value in power
+    ]
+    later_interrupted = build_window_observation(
+        window=window,
+        power_samples=later_cutoff,
+        humidity_samples=humidity,
+        thresholds=thresholds,
+    )
+    assert later_interrupted.excluded_reason == "incomplete_heating_cycle"
+
+    missing_power = [
+        (
+            ts,
+            (
+                -1.0
+                if start + timedelta(hours=7) <= ts < start + timedelta(hours=8)
+                else value
+            ),
+        )
+        for ts, value in power
+    ]
+    assert (
+        build_window_observation(
+            window=window,
+            power_samples=missing_power,
+            humidity_samples=humidity,
+            thresholds=thresholds,
+        ).excluded_reason
+        == "insufficient_power_coverage"
+    )
+
+    unknown = build_window_observation(
+        window=window,
+        power_samples=power,
+        humidity_samples=humidity[:10],
+        thresholds=thresholds,
+    )
+    assert not unknown.valid
+    assert unknown.excluded_reason == "insufficient_humidity_coverage"
+
+    without_schedule = build_window_observation(
+        window=HeatingWindow(start, end, ()),
+        power_samples=power,
+        humidity_samples=humidity,
+        thresholds=thresholds,
+    )
+    assert without_schedule.excluded_reason == "incomplete_heating_cycle"
+
+
+def test_window_observations_use_local_20_to_20_windows() -> None:
+    start = datetime(2026, 1, 1, 20, tzinfo=TZ)
+    end = start + timedelta(days=1)
+    power, humidity = _window_samples(start, shower=True)
+    window = HeatingWindow(
+        start, end, ((start + timedelta(hours=2), start + timedelta(hours=5)),)
+    )
+    observations = build_window_observations(
+        now=end,
+        tz_name="Europe/Stockholm",
+        power_samples=power,
+        humidity_samples=humidity,
+        windows=[window],
+        thresholds=derive_thresholds([0.0] * 500 + [1800.0] * 500),
+    )
+    assert observations[-1].day == start.date()
+    assert observations[-1].valid
+    assert observations[-1].category == "shower"
+    assert planning_window_start(end - timedelta(minutes=1)) == start
+    assert planning_window_start(end) == end
+
+
+def test_learning_requires_category_specific_history() -> None:
+    observations = [
+        DailyObservation(
+            day=datetime(2026, 1, 1).date() + timedelta(days=index),
+            weekday=index % 7,
+            category="no_shower",
+            runtime_hours=1.0,
+            valid=True,
+            excluded_reason=None,
+            coverage_ratio=1.0,
+            max_gap_minutes=5.0,
+            active_segments=1,
+        )
+        for index in range(20)
+    ]
+    assert (
+        estimate_runtime(observations, weekday=1, category="no_shower").required_hours
+        == 1
+    )
+    missing_shower = estimate_runtime(
+        observations, weekday=1, category="shower", default_runtime_hours=4.0
+    )
+    assert missing_shower.required_hours == 4.0
+    assert missing_shower.source_level == "default"
+
+
+def test_window_learning_handles_daylight_saving_transition() -> None:
+    start = datetime(2026, 3, 28, 20, tzinfo=TZ)
+    end = datetime(2026, 3, 29, 20, tzinfo=TZ)
+    start_utc = start.astimezone(timezone.utc)
+    samples = [
+        (start_utc + timedelta(minutes=5 * index), 50.0) for index in range(23 * 12 + 1)
+    ]
+    humidity = [
+        (start_utc - timedelta(minutes=30 - 5 * index), 50.0) for index in range(6)
+    ] + samples
+    power = [
+        (ts, 1800.0 if 12 <= index < 36 else 0.0)
+        for index, (ts, _) in enumerate(samples)
+    ]
+    window = HeatingWindow(
+        start,
+        end,
+        ((start_utc + timedelta(hours=1), start_utc + timedelta(hours=4)),),
+    )
+    result = build_window_observation(
+        window=window,
+        power_samples=power,
+        humidity_samples=humidity,
+        thresholds=derive_thresholds([0.0] * 500 + [1800.0] * 500),
+    )
+    assert result.valid
+    assert result.runtime_hours == 2.0
+    assert result.coverage_ratio == 1.0

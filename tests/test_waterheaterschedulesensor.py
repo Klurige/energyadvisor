@@ -1,8 +1,10 @@
 from datetime import datetime, timedelta
+from collections import deque
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from homeassistant.core import State
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import dt as dt_util
@@ -22,6 +24,11 @@ from custom_components.energyadvisor.binary_sensor import (
     async_setup_entry as async_setup_binary_sensor,
 )
 from custom_components.energyadvisor.models import EnergyAdvisorRuntimeData
+from custom_components.energyadvisor.water_heater_planner import (
+    DailyObservation,
+    HeatingWindow,
+    derive_thresholds,
+)
 from custom_components.energyadvisor.sensor import waterheaterschedulesensor
 from custom_components.energyadvisor.sensor.waterheaterschedulesensor import (
     PLAN_KEY,
@@ -171,8 +178,8 @@ async def test_first_start_plans_immediately_instead_of_at_planning_hour(
     plan = sensor._plan
     assert plan is not None
     assert plan.window_start == window_start
-    # No history yet: the default runtime of 4 h is planned in the time left.
-    assert len(plan.selected_slots) == 16
+    # No history yet: the configured starting runtime is planned.
+    assert len(plan.selected_slots) == 24
     assert all(slot.end > dt_util.now() for slot in plan.selected_slots)
     await _remove(sensor)
 
@@ -228,7 +235,7 @@ async def test_plan_without_prices_is_retried_but_a_real_plan_stays_fixed(
     price_listener()
     await hass.async_block_till_done()
     plan = sensor._plan
-    assert len(plan.selected_slots) == 16
+    assert len(plan.selected_slots) == 24
     assert sensor.available
 
     # New prices mid-window must not cause the heater to run a second time.
@@ -262,6 +269,99 @@ async def test_learning_runs_in_the_executor(hass, freezer) -> None:
     await _remove(sensor)
 
 
+@pytest.mark.parametrize(
+    ("sample_count", "expected_cap", "capped"), [(19, 6.0, True), (20, 7.0, False)]
+)
+async def test_runtime_cap_adapts_only_after_complete_evidence(
+    hass, freezer, sample_count, expected_cap, capped
+) -> None:
+    freezer.move_to(_local(2026, 3, 2, 10, 0))
+    sensor = _live_sensor(hass, _window_rates(_local(2026, 3, 1, 20, 0)))
+    observations = [
+        DailyObservation(
+            day=_local(2026, 1, 1).date() + timedelta(days=index),
+            weekday=index % 7,
+            category="shower",
+            runtime_hours=7.0,
+            valid=True,
+            excluded_reason=None,
+            coverage_ratio=1.0,
+            max_gap_minutes=5.0,
+            active_segments=1,
+        )
+        for index in range(sample_count)
+    ]
+    with patch.object(
+        waterheaterschedulesensor,
+        "_learn_from_samples",
+        return_value=(derive_thresholds([]), observations),
+    ):
+        await _add(hass, sensor)
+
+    assert sensor._plan.category == "shower"
+    assert sensor._plan.runtime_capped is capped
+    assert sensor.diagnostic_attributes["effective_max_hours"] == expected_cap
+    await _remove(sensor)
+
+
+async def test_humidity_and_plan_history_survive_restart(
+    hass, hass_storage, freezer
+) -> None:
+    freezer.move_to(_local(2026, 3, 2, 10, 0))
+    sensor = _live_sensor(hass, _window_rates(_local(2026, 3, 1, 20, 0)))
+    await _add(hass, sensor)
+    freezer.move_to(_local(2026, 3, 2, 10, 30))
+    hass.states.async_set(HUMIDITY_ENTITY, "65")
+    await hass.async_block_till_done()
+    freezer.move_to(_local(2026, 3, 2, 10, 35))
+    sensor._capture_current_humidity_state()
+    expected_samples = list(sensor._humidity_samples)
+    await _remove(sensor)
+    assert hass_storage[STORE_KEY]["data"]["windows"]
+
+    _restore(hass, {})
+    restarted = _live_sensor(hass)
+    await _add(hass, restarted)
+    assert (
+        list(restarted._humidity_samples)[: len(expected_samples)] == expected_samples
+    )
+    assert _local(2026, 3, 1).date() in restarted._heating_windows
+    await _remove(restarted)
+
+
+async def test_real_history_learns_distinct_shower_runtime(hass, freezer) -> None:
+    now = _local(2026, 3, 2, 20, 0)
+    freezer.move_to(now)
+    sensor = _live_sensor(hass, _window_rates(now))
+    await _add(hass, sensor)
+
+    start = now - timedelta(days=25)
+    power = []
+    humidity = [(start - timedelta(minutes=30 - index * 5), 50.0) for index in range(6)]
+    for day in range(25):
+        window_start = start + timedelta(days=day)
+        shower = day % 2 == 0
+        sensor._heating_windows[window_start.date()] = HeatingWindow(
+            window_start,
+            window_start + timedelta(days=1),
+            ((window_start + timedelta(hours=2), window_start + timedelta(hours=6)),),
+        )
+        for index in range(288):
+            ts = window_start + timedelta(minutes=5 * index)
+            power.append((ts, 1800.0 if 24 <= index < (60 if shower else 36) else 0.0))
+            humidity.append((ts, 65.0 if shower and 12 <= index < 15 else 50.0))
+    sensor._power_samples = deque(power)
+    sensor._humidity_samples = deque(humidity)
+
+    await sensor._async_generate_plan()
+
+    assert sensor._plan.category == "shower"
+    assert 3.0 < sensor._plan.required_runtime_hours < 6.0
+    assert sensor._historical_samples >= 10
+    assert sum(ob.valid for ob in sensor._observations) >= 20
+    await _remove(sensor)
+
+
 async def test_power_samples_are_stored_outside_the_restore_state(
     hass, hass_storage, freezer
 ) -> None:
@@ -276,12 +376,14 @@ async def test_power_samples_are_stored_outside_the_restore_state(
     samples = list(sensor._power_samples)
     assert samples[0] == (_local(2026, 3, 1, 12, 0), 2500.0)
     assert all(value == 0.0 for _ts, value in samples[1:])
+    assert sensor.diagnostic_attributes["effective_power_w"] == 2500.0
     assert "power_samples" not in sensor.extra_restore_state_data.as_dict()[RESTORE_KEY]
 
     await _remove(sensor)
     stored = hass_storage[STORE_KEY]["data"]
     assert stored["t"][0] == legacy_ts
     assert stored["v"] == [value for _ts, value in samples]
+    assert stored["peak_power_w"] == 2500.0
 
     # After a restart the samples are loaded from the store.
     _restore(hass, {})
@@ -289,6 +391,82 @@ async def test_power_samples_are_stored_outside_the_restore_state(
     await _add(hass, restarted)
     assert list(restarted._power_samples)[: len(samples)] == samples
     await _remove(restarted)
+
+
+async def test_learned_peak_is_used_for_future_plan_costs(hass, freezer) -> None:
+    freezer.move_to(_local(2026, 3, 2, 10, 0))
+    sensor = _live_sensor(hass, _window_rates(_local(2026, 3, 1, 20, 0)))
+    await _add(hass, sensor)
+    original_plan = sensor._plan
+    assert sensor.diagnostic_attributes["effective_power_w"] == 3000
+    assert sensor.diagnostic_attributes["learned_peak_power_w"] is None
+
+    for value in ("-10", "nan", "0"):
+        hass.states.async_set(POWER_ENTITY, value)
+        await hass.async_block_till_done()
+    assert sensor.diagnostic_attributes["effective_power_w"] == 3000
+
+    for value in ("1800", "1200"):
+        hass.states.async_set(POWER_ENTITY, value)
+        await hass.async_block_till_done()
+    assert sensor.diagnostic_attributes["learned_peak_power_w"] == 1800
+    assert sensor.diagnostic_attributes["effective_power_w"] == 1800
+    assert sensor._plan is original_plan
+
+    freezer.move_to(_local(2026, 3, 2, 20, 0))
+    sensor._price_sensor._rates = _window_rates(_local(2026, 3, 2, 20, 0))
+    await sensor._async_generate_plan()
+    assert sensor._plan.expected_cost == sum(
+        slot.cost * 1.8 * 0.25 for slot in sensor._plan.selected_slots
+    )
+    await _remove(sensor)
+
+
+async def test_peak_survives_sample_expiry_and_restart(
+    hass, hass_storage, freezer
+) -> None:
+    freezer.move_to(_local(2026, 3, 2, 10, 0))
+    sensor = _live_sensor(hass)
+    await _add(hass, sensor)
+    hass.states.async_set(POWER_ENTITY, "3500")
+    await hass.async_block_till_done()
+
+    freezer.move_to(_local(2026, 4, 5, 10, 0))
+    sensor._add_power_sample(dt_util.now(), 1200)
+    assert all(value != 3500 for _ts, value in sensor._power_samples)
+    await _remove(sensor)
+    assert hass_storage[STORE_KEY]["data"]["peak_power_w"] == 3500
+
+    _restore(hass, {})
+    restarted = _live_sensor(hass)
+    await _add(hass, restarted)
+    assert restarted.diagnostic_attributes["effective_power_w"] == 3500
+    await _remove(restarted)
+
+
+async def test_changing_power_sensor_discards_previous_history(
+    hass, hass_storage, freezer
+) -> None:
+    freezer.move_to(_local(2026, 3, 2, 10, 0))
+    sensor = _live_sensor(hass)
+    await _add(hass, sensor)
+    hass.states.async_set(POWER_ENTITY, "3500")
+    await hass.async_block_till_done()
+    await _remove(sensor)
+
+    new_entity = "sensor.replacement_heater_power"
+    hass.states.async_set(new_entity, "0")
+    _restore(hass, {})
+    restarted = _live_sensor(hass)
+    restarted._entry.options = {
+        **SCHEDULE_OPTIONS,
+        CONF_WATER_HEATER_POWER_ENTITY: new_entity,
+    }
+    await _add(hass, restarted)
+    assert restarted.diagnostic_attributes["effective_power_w"] == 3000
+    assert all(value == 0 for _ts, value in restarted._power_samples)
+    await _remove(restarted)
+    assert hass_storage[STORE_KEY]["data"]["power_entity"] == new_entity
 
 
 def test_expired_and_out_of_order_power_samples_are_dropped() -> None:

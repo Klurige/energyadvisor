@@ -173,13 +173,13 @@
         "data": {
           "water_heater_power_entity": "Varmvattenberedarens effektsensor",
           "water_heater_power_w": "Varmvattenberedarens märkeffekt",
-          "water_heater_max_hours": "Varmvattenberedarens värsta fall återladdningstid",
+          "water_heater_max_hours": "Varmvattenberedarens initiala återladdningstid",
           "bathroom_humidity_entity": "Badrummets luftfuktighetssensor"
         },
         "data_description": {
           "water_heater_power_entity": "Sensor som rapporterar varmvattenberedarens aktuella effekt och används för att följa återvärmning efter varmvattenanvändning.",
           "water_heater_power_w": "Ungefärlig full effekt för varmvattenberedaren i watt.",
-          "water_heater_max_hours": "Återladdningstid i värsta fall efter stor varmvattenanvändning.",
+          "water_heater_max_hours": "Initial återladdningstid och säkerhetsgräns i timmar. Gränsen kan höjas efter tillräckligt många avslutade uppvärmningscykler.",
           "bathroom_humidity_entity": "Badrummets luftfuktighetssensor som används för att upptäcka duschhändelser."
         }
       },
@@ -492,13 +492,13 @@
         "data": {
           "water_heater_power_entity": "Varmvattenberedarens effektsensor",
           "water_heater_power_w": "Varmvattenberedarens märkeffekt",
-          "water_heater_max_hours": "Varmvattenberedarens värsta fall återladdningstid",
+          "water_heater_max_hours": "Varmvattenberedarens initiala återladdningstid",
           "bathroom_humidity_entity": "Badrummets luftfuktighetssensor"
         },
         "data_description": {
           "water_heater_power_entity": "Sensor som rapporterar varmvattenberedarens aktuella effekt och används för att följa återvärmning efter varmvattenanvändning.",
           "water_heater_power_w": "Ungefärlig full effekt för varmvattenberedaren i watt.",
-          "water_heater_max_hours": "Återladdningstid i värsta fall efter stor varmvattenanvändning.",
+          "water_heater_max_hours": "Initial återladdningstid och säkerhetsgräns i timmar. Gränsen kan höjas efter tillräckligt många avslutade uppvärmningscykler.",
           "bathroom_humidity_entity": "Badrummets luftfuktighetssensor som används för att upptäcka duschhändelser."
         }
       },

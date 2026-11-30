@@ -38,6 +38,7 @@ as missing. Days below thresholds are excluded from learning.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -61,12 +62,10 @@ THRESHOLD_MIN_CLUSTER_SHARE = 0.05
 THRESHOLD_MIN_SEPARATION_W = 250.0
 THRESHOLD_HISTOGRAM_BINS = 40
 
-Category = Literal["no_shower", "shower"]
+Category = Literal["no_shower", "shower", "unknown"]
 SourceLevel = Literal[
     "same_weekday_same_category",
-    "same_weekday_any_category",
-    "other_weekday_same_category",
-    "all_observations",
+    "same_category",
     "default",
 ]
 
@@ -139,6 +138,300 @@ class SchedulePlan:
     runtime_capped: bool
     complete: bool
     incomplete_reason: str | None
+
+
+@dataclass(frozen=True)
+class HeatingWindow:
+    """A past recommendation, used to distinguish thermostat stops from cutoffs."""
+
+    start: datetime
+    end: datetime
+    on_slots: tuple[tuple[datetime, datetime], ...]
+
+
+HUMIDITY_BASELINE_WINDOW = timedelta(hours=1)
+HUMIDITY_BASELINE_MIN = timedelta(minutes=30)
+SHOWER_RISE_PCT = 10.0
+SHOWER_CONFIRMATION = timedelta(minutes=5)
+SHOWER_COOLDOWN = timedelta(hours=1)
+COMPLETION_CONFIRMATION = timedelta(minutes=5)
+MAX_CONFIRMATION_GAP = timedelta(minutes=10)
+
+
+def planning_window_start(now: datetime) -> datetime:
+    """Return the local 20:00 start of the window containing now."""
+    day = now.date() if now.hour >= PLANNING_HOUR else now.date() - timedelta(days=1)
+    return datetime.combine(day, time(PLANNING_HOUR), now.tzinfo)
+
+
+def _elapsed(start: datetime, end: datetime) -> float:
+    return end.timestamp() - start.timestamp()
+
+
+def _window_coverage(
+    samples: Sequence[tuple[datetime, float]],
+    start: datetime,
+    end: datetime,
+    *,
+    maximum: float | None = None,
+) -> tuple[float, float]:
+    """Return covered fraction and longest unknown gap, without bridging outages."""
+    start_ts, end_ts = start.timestamp(), end.timestamp()
+    duration = end_ts - start_ts
+    if duration <= 0:
+        return 0.0, 0.0
+    covered = 0.0
+    max_gap = 0.0
+    unknown_gap = 0.0
+    cursor = start_ts
+    last: tuple[datetime, float] | None = None
+    for sample in samples:
+        ts = sample[0].timestamp()
+        if ts <= start_ts:
+            last = sample
+            continue
+        if ts > end_ts:
+            break
+        if last is not None:
+            previous_ts = last[0].timestamp()
+            value = last[1]
+            valid = (
+                math.isfinite(value)
+                and value >= 0
+                and (maximum is None or value <= maximum)
+            )
+            if valid and ts - previous_ts <= MAX_GAP.total_seconds():
+                covered += ts - cursor
+                unknown_gap = 0.0
+            else:
+                unknown_gap += ts - cursor
+                max_gap = max(max_gap, unknown_gap)
+        else:
+            unknown_gap += ts - cursor
+            max_gap = max(max_gap, unknown_gap)
+        cursor = ts
+        last = sample
+    if cursor < end_ts:
+        if (
+            last is not None
+            and math.isfinite(last[1])
+            and last[1] >= 0
+            and (maximum is None or last[1] <= maximum)
+            and end_ts - last[0].timestamp() <= MAX_GAP.total_seconds()
+        ):
+            covered += end_ts - cursor
+        else:
+            unknown_gap += end_ts - cursor
+            max_gap = max(max_gap, unknown_gap)
+    return covered / duration, max_gap
+
+
+def classify_humidity(
+    samples: Sequence[tuple[datetime, float]], start: datetime, end: datetime
+) -> Category:
+    """Detect sustained rises over a rolling baseline, or unknown coverage."""
+    coverage, gap = _window_coverage(samples, start, end, maximum=100.0)
+    if coverage < MIN_COVERAGE_RATIO or gap > MAX_GAP.total_seconds():
+        return "unknown"
+
+    baseline: deque[tuple[datetime, float]] = deque()
+    baseline_minima: deque[tuple[datetime, float]] = deque()
+    candidate: tuple[datetime, float] | None = None
+    cooldown_until = 0.0
+    previous_ts: datetime | None = None
+    missing_baseline = False
+    for ts, value in samples:
+        if ts > end:
+            break
+        if ts < start - HUMIDITY_BASELINE_WINDOW:
+            continue
+        if previous_ts is not None:
+            gap = _elapsed(previous_ts, ts)
+            if gap > MAX_CONFIRMATION_GAP.total_seconds():
+                candidate = None
+            if gap > MAX_GAP.total_seconds():
+                baseline.clear()
+                baseline_minima.clear()
+        previous_ts = ts
+        while (
+            baseline
+            and _elapsed(baseline[0][0], ts) > HUMIDITY_BASELINE_WINDOW.total_seconds()
+        ):
+            baseline.popleft()
+        while (
+            baseline_minima
+            and _elapsed(baseline_minima[0][0], ts)
+            > HUMIDITY_BASELINE_WINDOW.total_seconds()
+        ):
+            baseline_minima.popleft()
+        if not math.isfinite(value) or not 0 <= value <= 100:
+            baseline.clear()
+            baseline_minima.clear()
+            candidate = None
+            if ts >= start:
+                missing_baseline = True
+            continue
+        if ts >= start and (
+            not baseline
+            or _elapsed(baseline[0][0], ts) < HUMIDITY_BASELINE_MIN.total_seconds()
+        ):
+            missing_baseline = True
+        if candidate is not None:
+            if value < candidate[1] + SHOWER_RISE_PCT:
+                candidate = None
+            elif _elapsed(candidate[0], ts) >= SHOWER_CONFIRMATION.total_seconds():
+                if ts >= start and ts.timestamp() >= cooldown_until:
+                    return "shower"
+                cooldown_until = ts.timestamp() + SHOWER_COOLDOWN.total_seconds()
+                candidate = None
+        if (
+            candidate is None
+            and baseline
+            and _elapsed(baseline[0][0], ts) >= HUMIDITY_BASELINE_MIN.total_seconds()
+            and ts.timestamp() >= cooldown_until
+        ):
+            low = baseline_minima[0][1]
+            if value >= low + SHOWER_RISE_PCT:
+                candidate = (ts, low)
+        baseline.append((ts, value))
+        while baseline_minima and baseline_minima[-1][1] >= value:
+            baseline_minima.pop()
+        baseline_minima.append((ts, value))
+    return "unknown" if missing_baseline else "no_shower"
+
+
+def build_window_observation(
+    *,
+    window: HeatingWindow,
+    power_samples: Sequence[tuple[datetime, float]],
+    humidity_samples: Sequence[tuple[datetime, float]],
+    thresholds: ThresholdResult,
+) -> DailyObservation:
+    """Measure a window only when its final heating cycle appears complete."""
+    start, end = window.start, window.end
+    category = classify_humidity(humidity_samples, start, end)
+    coverage, gap = _window_coverage(power_samples, start, end)
+    runtime = 0.0
+    segments = 0
+    active = False
+    completed = False
+    pending_stop: tuple[datetime, datetime] | None = None
+    previous: tuple[datetime, float] | None = None
+    slots: list[tuple[datetime, datetime]] = []
+    for slot_start, slot_end in sorted(window.on_slots):
+        if slots and slot_start <= slots[-1][1]:
+            slots[-1] = (slots[-1][0], max(slots[-1][1], slot_end))
+        else:
+            slots.append((slot_start, slot_end))
+    if thresholds.available:
+        for ts, value in power_samples:
+            if ts > end:
+                break
+            if previous is not None:
+                prev_ts, prev_value = previous
+                if _elapsed(prev_ts, ts) > MAX_CONFIRMATION_GAP.total_seconds():
+                    pending_stop = None
+                interval_start = max(start.timestamp(), prev_ts.timestamp())
+                interval_end = min(end.timestamp(), ts.timestamp())
+                if (
+                    active
+                    and prev_value >= 0
+                    and _elapsed(prev_ts, ts) <= MAX_GAP.total_seconds()
+                    and interval_end > interval_start
+                ):
+                    runtime += interval_end - interval_start
+            if ts < start and math.isfinite(value) and value >= 0:
+                active = value >= thresholds.active_heating_w
+                segments = int(active)
+            elif ts < end and math.isfinite(value) and value >= 0:
+                if (
+                    pending_stop is not None
+                    and value <= thresholds.non_heating_w
+                    and ts <= pending_stop[1]
+                    and _elapsed(pending_stop[0], ts)
+                    >= COMPLETION_CONFIRMATION.total_seconds()
+                ):
+                    completed = True
+                    pending_stop = None
+                if not active and value >= thresholds.active_heating_w:
+                    active = True
+                    segments += 1
+                    completed = False
+                    pending_stop = None
+                elif active and value <= thresholds.non_heating_w:
+                    active = False
+                    for slot_start, slot_end in slots:
+                        if (
+                            slot_start <= ts
+                            and ts.timestamp() + COMPLETION_CONFIRMATION.total_seconds()
+                            <= slot_end.timestamp()
+                        ):
+                            pending_stop = (ts, slot_end)
+                            break
+                    completed = False
+            elif value < 0:
+                active = False
+                completed = False
+                pending_stop = None
+            previous = (ts, value)
+
+    reason = None
+    if not thresholds.available:
+        reason = f"threshold_{thresholds.confidence}"
+    elif coverage < MIN_COVERAGE_RATIO or gap > MAX_GAP.total_seconds():
+        reason = "insufficient_power_coverage"
+    elif category == "unknown":
+        reason = "insufficient_humidity_coverage"
+    elif not completed or active:
+        reason = "incomplete_heating_cycle"
+    return DailyObservation(
+        day=start.date(),
+        weekday=start.weekday(),
+        category=category,
+        runtime_hours=runtime / 3600.0,
+        valid=reason is None,
+        excluded_reason=reason,
+        coverage_ratio=coverage,
+        max_gap_minutes=gap / 60.0,
+        active_segments=segments,
+    )
+
+
+def build_window_observations(
+    *,
+    now: datetime,
+    tz_name: str,
+    power_samples: Sequence[tuple[datetime, float]],
+    humidity_samples: Sequence[tuple[datetime, float]],
+    windows: Sequence[HeatingWindow],
+    thresholds: ThresholdResult,
+) -> list[DailyObservation]:
+    """Build observations for completed local planning windows."""
+    current_start = planning_window_start(now)
+    first_day = current_start.date() - timedelta(days=ROLLING_WINDOW_DAYS)
+    tz = dt_util.get_time_zone(tz_name)
+    by_day = {window.start.astimezone(tz).date(): window for window in windows}
+    observations = []
+    for offset in range(ROLLING_WINDOW_DAYS):
+        day = first_day + timedelta(days=offset)
+        start = datetime.combine(day, time(PLANNING_HOUR), tz)
+        end = datetime.combine(day + timedelta(days=1), time(PLANNING_HOUR), tz)
+        window = by_day.get(day, HeatingWindow(start, end, ()))
+        pfirst = bisect_left(power_samples, start - MAX_GAP, key=_sample_time)
+        plast = bisect_right(power_samples, end, key=_sample_time)
+        hfirst = bisect_left(
+            humidity_samples, start - HUMIDITY_BASELINE_WINDOW, key=_sample_time
+        )
+        hlast = bisect_right(humidity_samples, end, key=_sample_time)
+        observations.append(
+            build_window_observation(
+                window=window,
+                power_samples=power_samples[pfirst:plast],
+                humidity_samples=humidity_samples[hfirst:hlast],
+                thresholds=thresholds,
+            )
+        )
+    return observations
 
 
 def _finite_non_negative(value: float | int | None) -> float | None:
@@ -493,21 +786,16 @@ def _select_learning_set(
     weekday: int,
     category: Category,
 ) -> tuple[list[DailyObservation], SourceLevel]:
-    valid = [ob for ob in observations if ob.valid]
+    valid = [ob for ob in observations if ob.valid and ob.category != "unknown"]
     levels: list[tuple[SourceLevel, list[DailyObservation]]] = [
         (
             "same_weekday_same_category",
             [ob for ob in valid if ob.weekday == weekday and ob.category == category],
         ),
         (
-            "same_weekday_any_category",
-            [ob for ob in valid if ob.weekday == weekday],
+            "same_category",
+            [ob for ob in valid if ob.category == category],
         ),
-        (
-            "other_weekday_same_category",
-            [ob for ob in valid if ob.weekday != weekday and ob.category == category],
-        ),
-        ("all_observations", valid),
     ]
 
     for level, candidates in levels:
@@ -522,12 +810,13 @@ def estimate_runtime(
     *,
     weekday: int,
     category: Category,
+    default_runtime_hours: float = DEFAULT_RUNTIME_HOURS,
 ) -> RuntimeEstimate:
     """Estimate runtime from valid observations with fallback hierarchy."""
     candidates, source_level = _select_learning_set(observations, weekday, category)
     if not candidates:
         return RuntimeEstimate(
-            required_hours=DEFAULT_RUNTIME_HOURS,
+            required_hours=default_runtime_hours,
             percentile_hours=None,
             sample_count=0,
             source_level="default",
@@ -538,7 +827,7 @@ def estimate_runtime(
     ]
     if not runtimes:
         return RuntimeEstimate(
-            required_hours=DEFAULT_RUNTIME_HOURS,
+            required_hours=default_runtime_hours,
             percentile_hours=None,
             sample_count=len(candidates),
             source_level=source_level,
@@ -549,12 +838,12 @@ def estimate_runtime(
     sample_count = len(runtimes)
 
     if sample_count < MIN_LEARNED_SAMPLES:
-        runtime = DEFAULT_RUNTIME_HOURS
+        runtime = default_runtime_hours
     elif sample_count < FULL_LEARNED_SAMPLES:
         weight = (sample_count - MIN_LEARNED_SAMPLES) / (
             FULL_LEARNED_SAMPLES - MIN_LEARNED_SAMPLES
         )
-        runtime = (DEFAULT_RUNTIME_HOURS * (1.0 - weight)) + (learned * weight)
+        runtime = (default_runtime_hours * (1.0 - weight)) + (learned * weight)
     else:
         runtime = learned
 

@@ -13,7 +13,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import logging
 import math
 from typing import TYPE_CHECKING
@@ -51,16 +51,19 @@ from ..const import (
 )
 from ..water_heater_planner import (
     PLANNING_HOUR,
+    FULL_LEARNED_SAMPLES,
     ROLLING_WINDOW_DAYS,
     DailyObservation,
+    HeatingWindow,
     PlannedSlot,
     SchedulePlan,
     ThresholdResult,
-    build_daily_observations,
+    build_window_observations,
     build_schedule_plan,
     compute_max_hours_adequacy,
     derive_thresholds,
     estimate_runtime,
+    planning_window_start,
     plan_state_at,
 )
 
@@ -73,28 +76,28 @@ STORE_VERSION = 1
 RESTORE_KEY = "water_heater_schedule"
 # Only read to migrate samples saved in the restore state by older versions.
 POWER_SAMPLES_KEY = "power_samples"
-HUMIDITY_DAILY_MAX_KEY = "humidity_daily_max"
 OBSERVATIONS_KEY = "observations"
 PLAN_KEY = "plan"
 SAMPLES_STORE_VERSION = 1
 SAMPLES_SAVE_DELAY_S = 600
-SHOWER_HUMIDITY_PCT = 100.0
 SAMPLE_RETENTION = timedelta(days=ROLLING_WINDOW_DAYS + 2)
 
 
 def _learn_from_samples(
     samples: list[tuple[datetime, float]],
-    today: date,
+    humidity_samples: list[tuple[datetime, float]],
+    windows: list[HeatingWindow],
+    now: datetime,
     tz_name: str,
-    shower_days: set[date],
 ) -> tuple[ThresholdResult, list[DailyObservation]]:
     """Derive thresholds and daily observations; runs in the executor."""
     thresholds = derive_thresholds([value for _ts, value in samples])
-    observations = build_daily_observations(
-        today=today,
+    observations = build_window_observations(
+        now=now,
         tz_name=tz_name,
         power_samples=samples,
-        shower_days=shower_days,
+        humidity_samples=humidity_samples,
+        windows=windows,
         thresholds=thresholds,
     )
     return thresholds, observations
@@ -151,16 +154,22 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         self._runtime_capped = False
         self._max_hours_adequacy = "unknown"
         self._max_hours_evidence: dict[str, int] = {"valid_days": 0, "exceed_days": 0}
+        self._effective_max_hours = float(
+            entry.options.get(CONF_WATER_HEATER_MAX_HOURS) or 0.0
+        )
+        self._previous_window_category = "unknown"
         self._plan_complete = False
         self._plan_incomplete_reason: str | None = None
         self._state = "off"
         self._last_calculation: datetime | None = None
 
         self._power_samples: deque[tuple[datetime, float]] = deque()
-        self._samples_store: Store[dict[str, list[float]]] | None = None
+        self._humidity_samples: deque[tuple[datetime, float]] = deque()
+        self._heating_windows: dict[date, HeatingWindow] = {}
+        self._peak_power_w: float | None = None
+        self._samples_store: Store[dict[str, Any]] | None = None
         self._plan_lock = asyncio.Lock()
         self._removed = False
-        self._humidity_daily_max: dict[str, float] = {}
         self._boundary_unsubs: list[Callable[[], None]] = []
         self._update_listeners: list[Callable[[], None]] = []
 
@@ -241,10 +250,28 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             await self._samples_store.async_save(self._samples_store_data())
         await super().async_will_remove_from_hass()
 
-    def _samples_store_data(self) -> dict[str, list[float]]:
+    def _samples_store_data(self) -> dict[str, Any]:
         return {
             "t": [round(ts.timestamp(), 1) for ts, _value in self._power_samples],
             "v": [value for _ts, value in self._power_samples],
+            "power_entity": self._entry.options.get(CONF_WATER_HEATER_POWER_ENTITY),
+            "peak_power_w": self._peak_power_w,
+            "humidity_entity": self._entry.options.get(CONF_BATHROOM_HUMIDITY_ENTITY),
+            "humidity_t": [
+                round(ts.timestamp(), 1) for ts, _ in self._humidity_samples
+            ],
+            "humidity_v": [value for _, value in self._humidity_samples],
+            "windows": [
+                {
+                    "start": window.start.timestamp(),
+                    "end": window.end.timestamp(),
+                    "slots": [
+                        [start.timestamp(), end.timestamp()]
+                        for start, end in window.on_slots
+                    ],
+                }
+                for window in self._heating_windows.values()
+            ],
         }
 
     def _plan_needs_refresh(self, now: datetime) -> bool:
@@ -328,7 +355,8 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
                 "version": STORE_VERSION,
                 RESTORE_KEY: {
                     PLAN_KEY: plan_payload,
-                    HUMIDITY_DAILY_MAX_KEY: self._humidity_daily_max,
+                    "effective_max_hours": self._effective_max_hours,
+                    "previous_window_shower_category": self._previous_window_category,
                     OBSERVATIONS_KEY: [
                         {
                             "day": ob.day.isoformat(),
@@ -354,10 +382,63 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             if self._samples_store is not None
             else None
         )
-        if isinstance(stored_samples, dict):
+        stored_entity = (
+            stored_samples.get("power_entity")
+            if isinstance(stored_samples, dict)
+            else None
+        )
+        current_entity = self._entry.options.get(CONF_WATER_HEATER_POWER_ENTITY)
+        if stored_entity is not None and stored_entity != current_entity:
+            _LOGGER.info("Water-heater power sensor changed; starting new history")
+        elif isinstance(stored_samples, dict):
             self._set_power_samples(
                 zip(stored_samples.get("t", []), stored_samples.get("v", [])), tz
             )
+            peak = self._parse_float(stored_samples.get("peak_power_w"))
+            if peak is not None:
+                self._record_power_peak(peak)
+            for row in stored_samples.get("windows", []):
+                try:
+                    start = datetime.fromtimestamp(float(row["start"]), tz)
+                    end = datetime.fromtimestamp(float(row["end"]), tz)
+                    slots = tuple(
+                        (
+                            datetime.fromtimestamp(float(slot[0]), tz),
+                            datetime.fromtimestamp(float(slot[1]), tz),
+                        )
+                        for slot in row["slots"]
+                    )
+                    self._heating_windows[start.date()] = HeatingWindow(
+                        start, end, slots
+                    )
+                except (
+                    IndexError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    OSError,
+                    OverflowError,
+                ):
+                    _LOGGER.warning("Ignoring invalid stored water-heater window")
+
+        if isinstance(stored_samples, dict):
+            stored_humidity_entity = stored_samples.get("humidity_entity")
+            current_humidity_entity = self._entry.options.get(
+                CONF_BATHROOM_HUMIDITY_ENTITY
+            )
+            if (
+                stored_humidity_entity is not None
+                and stored_humidity_entity != current_humidity_entity
+            ):
+                _LOGGER.info("Bathroom humidity sensor changed; starting new history")
+            else:
+                self._humidity_samples = self._parse_samples(
+                    zip(
+                        stored_samples.get("humidity_t", []),
+                        stored_samples.get("humidity_v", []),
+                    ),
+                    tz,
+                )
 
         restored = await self.async_get_last_extra_data()
         if restored is None:
@@ -368,17 +449,16 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             self._prune_history()
             return
 
+        effective_max = self._parse_float(payload.get("effective_max_hours"))
+        if effective_max is not None and effective_max > 0:
+            self._effective_max_hours = effective_max
+        previous_category = payload.get("previous_window_shower_category")
+        if previous_category in ("shower", "no_shower", "unknown"):
+            self._previous_window_category = previous_category
+
         if stored_samples is None and payload.get(POWER_SAMPLES_KEY):
             self._set_power_samples(payload[POWER_SAMPLES_KEY], tz)
             self._schedule_samples_save()
-
-        humidity = payload.get(HUMIDITY_DAILY_MAX_KEY)
-        if isinstance(humidity, dict):
-            self._humidity_daily_max = {
-                str(day): float(value)
-                for day, value in humidity.items()
-                if isinstance(day, str)
-            }
 
         restored_obs = []
         for row in payload.get(OBSERVATIONS_KEY, []):
@@ -449,9 +529,17 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
                         else None
                     ),
                 )
+                self._required_runtime_hours = self._plan.required_runtime_hours
+                self._runtime_capped = self._plan.runtime_capped
+                self._plan_complete = self._plan.complete
+                self._plan_incomplete_reason = self._plan.incomplete_reason
             except (KeyError, TypeError, ValueError, OSError):
                 self._plan = None
 
+        if self._plan is not None and (
+            stored_entity is None or stored_entity == current_entity
+        ):
+            self._remember_plan(self._plan)
         self._prune_history()
 
     @property
@@ -497,30 +585,15 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
     @callback
     def _handle_power_state_change(self, event: Event) -> None:
         new_state = event.data.get("new_state")
-        if new_state is None:
-            return
-        value = self._parse_float(new_state.state)
-        if value is None:
-            return
-        self._add_power_sample(dt_util.now(), value)
-        if self._transition_entity_id == self._entry.options.get(
-            CONF_WATER_HEATER_POWER_ENTITY
-        ):
-            self._refresh_state_only()
+        value = self._parse_float(new_state.state) if new_state is not None else None
+        self._add_power_sample(dt_util.now(), value if value is not None else -1.0)
+        self._refresh_state_only()
 
     @callback
     def _handle_humidity_state_change(self, event: Event) -> None:
         new_state = event.data.get("new_state")
-        if new_state is None:
-            return
-        value = self._parse_float(new_state.state)
-        if value is None:
-            return
-        day = dt_util.now().date().isoformat()
-        self._humidity_daily_max[day] = max(
-            self._humidity_daily_max.get(day, 0.0), value
-        )
-        self._prune_history()
+        value = self._parse_float(new_state.state) if new_state is not None else None
+        self._add_humidity_sample(dt_util.now(), value)
 
     @callback
     def _handle_transition_state_change(self, _event: Event) -> None:
@@ -538,21 +611,27 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         if not entity_id:
             return
         state = self.hass.states.get(entity_id)
-        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
-            return
-        value = self._parse_float(state.state)
-        if value is None:
-            return
-        self._add_power_sample(dt_util.now(), value)
+        value = self._parse_float(state.state) if state is not None else None
+        self._add_power_sample(dt_util.now(), value if value is not None else -1.0)
 
     def _add_power_sample(self, ts: datetime, value: float) -> None:
         """Append a sample, keeping the deque sorted, and drop expired ones."""
+        ts = ts.astimezone(timezone.utc)
         if self._power_samples and ts < self._power_samples[-1][0]:
             # The clock went backwards; keep the samples ordered by time.
             return
         self._power_samples.append((ts, value))
+        self._record_power_peak(value)
         self._prune_power_samples(ts)
         self._schedule_samples_save()
+
+    def _record_power_peak(self, value: float) -> None:
+        if (
+            math.isfinite(value)
+            and value > 0
+            and (self._peak_power_w is None or value > self._peak_power_w)
+        ):
+            self._peak_power_w = value
 
     def _prune_power_samples(self, now: datetime) -> None:
         cutoff = now - SAMPLE_RETENTION
@@ -562,18 +641,24 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
 
     def _set_power_samples(self, rows: Any, tz: Any) -> None:
         """Replace the samples with valid ``(timestamp, value)`` rows, sorted."""
+        self._power_samples = self._parse_samples(rows, tz)
+        for _ts, value in self._power_samples:
+            self._record_power_peak(value)
+
+    @staticmethod
+    def _parse_samples(rows: Any, tz: Any) -> deque[tuple[datetime, float]]:
         samples: list[tuple[datetime, float]] = []
         for row in rows:
             try:
                 raw_ts, raw_value = row
-                ts = datetime.fromtimestamp(float(raw_ts), tz)
+                ts = datetime.fromtimestamp(float(raw_ts), tz).astimezone(timezone.utc)
                 value = float(raw_value)
             except (TypeError, ValueError, OSError, OverflowError):
                 continue
             if math.isfinite(value):
                 samples.append((ts, value))
         samples.sort(key=lambda sample: sample[0])
-        self._power_samples = deque(samples)
+        return deque(samples)
 
     def _schedule_samples_save(self) -> None:
         if self._samples_store is not None:
@@ -586,25 +671,31 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         if not entity_id:
             return
         state = self.hass.states.get(entity_id)
-        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        humidity = self._parse_float(state.state) if state is not None else None
+        self._add_humidity_sample(dt_util.now(), humidity)
+
+    def _add_humidity_sample(self, ts: datetime, value: float | None) -> None:
+        ts = ts.astimezone(timezone.utc)
+        if self._humidity_samples and ts < self._humidity_samples[-1][0]:
             return
-        humidity = self._parse_float(state.state)
-        if humidity is None:
-            return
-        day = dt_util.now().date().isoformat()
-        self._humidity_daily_max[day] = max(
-            self._humidity_daily_max.get(day, 0.0), humidity
-        )
+        valid = value is not None and math.isfinite(value) and 0 <= value <= 100
+        self._humidity_samples.append((ts, value if valid else -1.0))
+        cutoff = ts - SAMPLE_RETENTION
+        while self._humidity_samples and self._humidity_samples[0][0] < cutoff:
+            self._humidity_samples.popleft()
+        self._schedule_samples_save()
 
     def _prune_history(self) -> None:
         now = dt_util.now()
         self._prune_power_samples(now)
 
-        day_cutoff = (now.date() - SAMPLE_RETENTION).isoformat()
-        self._humidity_daily_max = {
-            day: value
-            for day, value in self._humidity_daily_max.items()
-            if day >= day_cutoff
+        cutoff = now - SAMPLE_RETENTION
+        while self._humidity_samples and self._humidity_samples[0][0] < cutoff:
+            self._humidity_samples.popleft()
+        self._heating_windows = {
+            day: window
+            for day, window in self._heating_windows.items()
+            if window.end >= cutoff
         }
         self._observations = [
             ob
@@ -628,39 +719,56 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         now = dt_util.now().astimezone(dt_util.get_time_zone(tz_name))
         self._capture_current_power_sample()
         self._capture_current_humidity_state()
-
-        shower_days: set[date] = set()
-        for day_text, humidity in self._humidity_daily_max.items():
-            if humidity < SHOWER_HUMIDITY_PCT:
-                continue
-            try:
-                shower_days.add(date.fromisoformat(day_text))
-            except ValueError:
-                continue
+        self._prune_history()
 
         thresholds, observations = await self.hass.async_add_executor_job(
             _learn_from_samples,
             list(self._power_samples),
-            now.date(),
+            list(self._humidity_samples),
+            list(self._heating_windows.values()),
+            now,
             tz_name,
-            shower_days,
         )
         if self._removed:
             return
         self._thresholds = thresholds
         self._observations = observations
 
-        shower_today = now.date() in shower_days
-        category = "shower" if shower_today else "no_shower"
-
-        estimate = estimate_runtime(
-            observations,
-            weekday=now.weekday(),
-            category=category,
+        power_w = self._effective_power_w
+        configured_hours = float(
+            self._entry.options.get(CONF_WATER_HEATER_MAX_HOURS, 0.0)
         )
-
-        power_w = float(self._entry.options.get(CONF_WATER_HEATER_POWER_W, 0.0))
-        max_hours = float(self._entry.options.get(CONF_WATER_HEATER_MAX_HOURS, 0.0))
+        current_start = planning_window_start(now)
+        prior_category = observations[-1].category
+        estimates = {
+            category: estimate_runtime(
+                observations,
+                weekday=current_start.weekday(),
+                category=category,
+                default_runtime_hours=configured_hours,
+            )
+            for category in ("no_shower", "shower")
+        }
+        category = max(
+            estimates,
+            key=lambda key: (
+                estimates[key].required_hours,
+                estimates[key].source_level
+                in ("same_weekday_same_category", "same_category"),
+                key == prior_category,
+            ),
+        )
+        estimate = estimates[category]
+        shower_today = prior_category == "shower"
+        max_hours = configured_hours
+        if estimate.sample_count >= FULL_LEARNED_SAMPLES and estimate.source_level in (
+            "same_weekday_same_category",
+            "same_category",
+        ):
+            max_hours = max(
+                configured_hours,
+                min(24.0, math.ceil(estimate.required_hours * 4) / 4),
+            )
 
         rates = list(self._price_sensor._rates)
         plan = build_schedule_plan(
@@ -675,10 +783,14 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         )
 
         adequacy, adequacy_evidence = compute_max_hours_adequacy(
-            observations, max_hours
+            observations, configured_hours
         )
 
         self._plan = plan
+        self._remember_plan(plan)
+        self._schedule_samples_save()
+        self._effective_max_hours = max_hours
+        self._previous_window_category = prior_category
         self._required_runtime_hours = estimate.required_hours
         self._required_slots = plan.required_slots
         self._runtime_source_level = estimate.source_level
@@ -705,6 +817,13 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
 
         self._reschedule_slot_boundaries()
         self._refresh_state_only()
+
+    def _remember_plan(self, plan: SchedulePlan) -> None:
+        self._heating_windows[plan.window_start.date()] = HeatingWindow(
+            plan.window_start,
+            plan.window_end,
+            tuple((slot.start, slot.end) for slot in plan.selected_slots),
+        )
 
     def _reschedule_slot_boundaries(self) -> None:
         for unsubscribe in self._boundary_unsubs:
@@ -775,6 +894,12 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         return {"on_slots": self.on_slots}
 
     @property
+    def _effective_power_w(self) -> float:
+        if self._peak_power_w is not None:
+            return self._peak_power_w
+        return float(self._entry.options.get(CONF_WATER_HEATER_POWER_W, 0.0))
+
+    @property
     def diagnostic_attributes(self) -> dict[str, Any]:
         options = self._entry.options
         missing_config = self._missing_requirements()
@@ -805,12 +930,16 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             "total_expected_schedule_cost": (
                 self._plan.expected_cost if self._plan else 0.0
             ),
+            "learned_peak_power_w": self._peak_power_w,
+            "effective_power_w": self._effective_power_w,
             "historical_sample_count": self._historical_samples,
             "runtime_percentile": self._runtime_percentile,
             "last_calculation_time": (
                 self._last_calculation.isoformat() if self._last_calculation else None
             ),
             "runtime_capped": self._runtime_capped,
+            "effective_max_hours": self._effective_max_hours,
+            "previous_window_shower_category": self._previous_window_category,
             "max_hours_adequacy": self._max_hours_adequacy,
             "plan_status": "complete" if self._plan_complete else "incomplete",
             "plan_incomplete_reason": self._plan_incomplete_reason,
@@ -833,7 +962,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         }
 
     @staticmethod
-    def _parse_float(value: str) -> float | None:
+    def _parse_float(value: Any) -> float | None:
         try:
             number = float(value)
         except (TypeError, ValueError):
