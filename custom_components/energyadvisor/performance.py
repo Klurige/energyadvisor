@@ -6,16 +6,60 @@ Energy is AC-side kWh; SoC is stored energy, with symmetric conversion losses.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+import base64
+import binascii
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
+import json
 import math
 from statistics import mean
 from zoneinfo import ZoneInfo
+import zlib
 
 from .performance_config import EvaluationSettings
 
 EPSILON = 1e-8
-FORMULA_VERSION = 1
+FORMULA_VERSION = 2
+EVIDENCE_SCHEMA_VERSION = 2
+HEATER_RUN_FIELDS = (
+    "runs",
+    "required_runtime_hours",
+    "delivered_runtime_hours",
+    "runtime_fulfilment",
+    "scheduled_runtime_hours",
+    "runtime_window_coverage",
+    "runtime_capped",
+    "external_pauses",
+    "phase_guard_pauses",
+    "manual_overrides",
+    "unattributed_switch_changes",
+)
+
+
+def _pack_rows(rows: list) -> list | dict:
+    """Losslessly compress large JSON arrays when it reduces storage."""
+    raw = json.dumps(rows, separators=(",", ":"), ensure_ascii=False).encode()
+    encoded = base64.b64encode(zlib.compress(raw)).decode("ascii")
+    if len(encoded) + 35 < len(raw):
+        return {"encoding": "zlib-json", "data": encoded}
+    return rows
+
+
+def _unpack_rows(value: list | dict) -> list:
+    if isinstance(value, list):
+        return value
+    if not isinstance(value, dict) or value.get("encoding") != "zlib-json":
+        raise ValueError("Unsupported evidence array encoding")
+    try:
+        result = json.loads(
+            zlib.decompress(base64.b64decode(value["data"], validate=True))
+        )
+    except (KeyError, TypeError, binascii.Error, zlib.error, ValueError) as err:
+        raise ValueError("Invalid compressed evidence array") from err
+    if not isinstance(result, list):
+        raise ValueError("Invalid evidence array")
+    return result
 
 
 @dataclass(frozen=True)
@@ -63,6 +107,86 @@ class DayEvidence:
     flags: tuple[str, ...] = ()
     totals: dict[str, float] = field(default_factory=dict)
     hourly_import: tuple[dict, ...] = ()
+    observer_first_seen: float | None = None
+    phase_floor_a: float | None = None
+    archived_safety: dict | None = None
+    heater_threshold_w: float | None = None
+    archived_heater_runs: dict | None = None
+    evidence_schema_version: int = EVIDENCE_SCHEMA_VERSION
+
+    def to_dict(self) -> dict:
+        """Serialize evidence compactly without losing interval precision."""
+        origin, _ = day_bounds(date.fromisoformat(self.day), self.timezone)
+
+        def encode(row: Interval) -> list:
+            values = [row.start - origin, row.end - origin, row.value]
+            if row.attributes or row.context is not None:
+                values.append(row.attributes)
+            if row.context is not None:
+                values.append(row.context)
+            return values
+
+        packed = _pack_rows if self.evidence_schema_version >= 2 else lambda rows: rows
+        result = {
+            "evidence_schema_version": self.evidence_schema_version,
+            "day": self.day,
+            "timezone": self.timezone,
+            "slots": [list(asdict(slot).values()) for slot in self.slots],
+            "coverage": self.coverage,
+            "series": {
+                role: packed([encode(r) for r in rows])
+                for role, rows in self.series.items()
+            },
+            "heater_plans": list(self.heater_plans),
+            "writes": packed(list(self.writes)),
+            "flags": list(self.flags),
+            "totals": self.totals,
+            "hourly_import": list(self.hourly_import),
+            "observer_first_seen": self.observer_first_seen,
+            "phase_floor_a": self.phase_floor_a,
+            "archived_safety": self.archived_safety,
+        }
+        if self.evidence_schema_version >= 2:
+            result["heater_threshold_w"] = self.heater_threshold_w
+            result["archived_heater_runs"] = self.archived_heater_runs
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict) -> DayEvidence:
+        if data.get("evidence_schema_version") not in (1, EVIDENCE_SCHEMA_VERSION):
+            raise ValueError("archive_schema_outdated")
+        origin, _ = day_bounds(date.fromisoformat(data["day"]), data["timezone"])
+
+        def decode(row: list) -> Interval:
+            return Interval(
+                origin + row[0],
+                origin + row[1],
+                row[2],
+                row[3] if len(row) > 3 else {},
+                row[4] if len(row) > 4 else None,
+            )
+
+        return cls(
+            day=data["day"],
+            timezone=data["timezone"],
+            slots=tuple(ActualSlot(*row) for row in data["slots"]),
+            coverage=data["coverage"],
+            series={
+                role: tuple(decode(row) for row in _unpack_rows(rows))
+                for role, rows in data["series"].items()
+            },
+            heater_plans=tuple(data["heater_plans"]),
+            writes=tuple(_unpack_rows(data["writes"])),
+            flags=tuple(data["flags"]),
+            totals=data["totals"],
+            hourly_import=tuple(data["hourly_import"]),
+            observer_first_seen=data.get("observer_first_seen"),
+            phase_floor_a=data.get("phase_floor_a"),
+            archived_safety=data.get("archived_safety"),
+            heater_threshold_w=data.get("heater_threshold_w"),
+            archived_heater_runs=data.get("archived_heater_runs"),
+            evidence_schema_version=data["evidence_schema_version"],
+        )
 
 
 def day_bounds(day: date, tz_name: str) -> tuple[float, float]:
@@ -82,6 +206,27 @@ def finite(value: object) -> float | None:
 
 def clipped(value: float) -> float:
     return min(100.0, max(0.0, value))
+
+
+def exclusion_reasons(missing: list[str]) -> list[str]:
+    energy_roles = {
+        "import",
+        "export",
+        "charge",
+        "discharge",
+        "solar",
+        "load",
+        "heater_energy",
+    }
+    reasons = []
+    for role in sorted(set(missing)):
+        if role in energy_roles:
+            reasons.append("missing_energy_" + role)
+        elif role.startswith("battery_benchmark_"):
+            reasons.append("benchmark_" + role.removeprefix("battery_benchmark_"))
+        else:
+            reasons.append("missing_" + role)
+    return reasons
 
 
 def net_cost(net_kwh: float, cost: float, credit: float) -> float:
@@ -167,7 +312,11 @@ def hindsight_benchmark(
     }
 
 
-def price_capture(slots: tuple[ActualSlot, ...]) -> dict:
+def price_capture(
+    slots: tuple[ActualSlot, ...],
+    benchmark: dict | None = None,
+    heater: dict | None = None,
+) -> dict:
     usable = [s for s in slots if s.cost is not None and s.imported is not None]
     if not usable:
         return {"status": "missing_data"}
@@ -181,7 +330,33 @@ def price_capture(slots: tuple[ActualSlot, ...]) -> dict:
     savings = reference - actual
     cheap = energy * min(float(s.cost) for s in priced)
     dear = energy * max(float(s.cost) for s in priced)
-    denominator = reference - cheap if savings >= 0 else dear - reference
+    opportunities_available = (
+        benchmark is not None
+        and benchmark.get("value_including_inventory") is not None
+        and heater is not None
+        and heater.get("optimal_cost") is not None
+        and heater.get("energy_kwh") is not None
+    )
+    battery_opportunity = (
+        max(0.0, benchmark["value_including_inventory"])
+        if opportunities_available
+        else None
+    )
+    heater_opportunity = (
+        max(0.0, heater["energy_kwh"] * average - heater["optimal_cost"])
+        if opportunities_available
+        else None
+    )
+    achievable = (
+        max(battery_opportunity + heater_opportunity, 1.0)
+        if opportunities_available
+        else None
+    )
+    denominator = (
+        achievable
+        if savings >= 0 and achievable is not None
+        else reference - cheap if savings >= 0 else dear - reference
+    )
     score = 50 + 50 * savings / denominator if denominator > EPSILON else 50.0
     return {
         "status": "ok",
@@ -192,6 +367,10 @@ def price_capture(slots: tuple[ActualSlot, ...]) -> dict:
         "savings": savings,
         "savings_pct": 100 * savings / reference if reference > EPSILON else None,
         "score": clipped(score) if energy > EPSILON else None,
+        "battery_opportunity": battery_opportunity,
+        "heater_opportunity": heater_opportunity,
+        "achievable": achievable,
+        "opportunity_fallback": not opportunities_available,
     }
 
 
@@ -375,15 +554,48 @@ def value_at(series: tuple[Interval, ...], stamp: float) -> Interval | None:
     return next((row for row in series if row.start <= stamp < row.end), None)
 
 
+def _joined_heater_intervals(
+    switch: tuple[Interval, ...],
+    power: tuple[Interval, ...],
+    switch_ends: list[float],
+    power_ends: list[float],
+    start: float,
+    end: float,
+):
+    """Sweep ordered, non-overlapping state intervals across a planned window."""
+    switch_index = bisect_right(switch_ends, start)
+    power_index = bisect_right(power_ends, start)
+    cursor = start
+    while cursor < end:
+        while switch_index < len(switch) and switch[switch_index].end <= cursor:
+            switch_index += 1
+        while power_index < len(power) and power[power_index].end <= cursor:
+            power_index += 1
+        next_switch = switch[switch_index] if switch_index < len(switch) else None
+        next_power = power[power_index] if power_index < len(power) else None
+        sw = next_switch if next_switch and next_switch.start <= cursor else None
+        watts = next_power if next_power and next_power.start <= cursor else None
+        switch_boundary = sw.end if sw else next_switch.start if next_switch else end
+        power_boundary = watts.end if watts else next_power.start if next_power else end
+        finish = min(end, switch_boundary, power_boundary)
+        if finish <= cursor:
+            raise ValueError("Invalid heater interval ordering")
+        yield cursor, finish, sw, watts
+        cursor = finish
+
+
 def heater_runs(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
     """Join heating across external pauses while keeping the parent plan/run."""
     series = evidence.series
     switch = series.get("heater_switch", ())
     power = series.get("heater_power", ())
     auto = series.get("heater_auto", ())
+    switch_ends = [row.end for row in switch]
+    power_ends = [row.end for row in power]
     runs = []
     pauses = overrides = confirmed_guard = 0
     day_start, day_end = day_bounds(date.fromisoformat(evidence.day), evidence.timezone)
+    auto_index = 0
     for index, row in enumerate(switch):
         if row.value not in ("on", "off"):
             continue
@@ -393,7 +605,14 @@ def heater_runs(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
             and switch[index - 1].value != row.value
             and day_start <= row.start < day_end
         ):
-            automatic = value_at(auto, row.start)
+            while auto_index < len(auto) and auto[auto_index].end <= row.start:
+                auto_index += 1
+            automatic = (
+                auto[auto_index]
+                if auto_index < len(auto)
+                and auto[auto_index].start <= row.start < auto[auto_index].end
+                else None
+            )
             cause = row.attributes.get("cause", "unknown")
             if (automatic and automatic.value == "off") or cause == "manual":
                 overrides += 1
@@ -406,29 +625,19 @@ def heater_runs(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
             else:
                 windows.append([slot["start"], slot["end"]])
         for start, end in windows:
+            completed_plan = day_start < plan["end"] <= day_end
+            if start >= day_end or (end <= day_start and not completed_plan):
+                continue
+            observed_start = start if completed_plan else max(start, day_start)
+            observed_end = min(end, day_end)
             active_minutes = enabled_minutes = known_minutes = 0.0
             cutoff = False
             run_pauses = 0
-            boundaries = sorted(
-                {
-                    start,
-                    end,
-                    *(
-                        max(start, r.start)
-                        for r in switch + power
-                        if r.start < end and r.end > start
-                    ),
-                    *(
-                        min(end, r.end)
-                        for r in switch + power
-                        if r.start < end and r.end > start
-                    ),
-                }
-            )
             previous_switch = None
             was_heating = False
-            for left, right in zip(boundaries, boundaries[1:]):
-                sw, watts = value_at(switch, left), value_at(power, left)
+            for left, right, sw, watts in _joined_heater_intervals(
+                switch, power, switch_ends, power_ends, observed_start, observed_end
+            ):
                 if (
                     sw is None
                     or sw.value not in ("on", "off")
@@ -487,7 +696,7 @@ def heater_runs(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
         run["known_minutes"] / 60 for run in runs if run["plan_id"] in completed_ids
     )
     return {
-        "runs": runs,
+        "runs": [r for r in runs if r["start"] < day_end and r["end"] > day_start],
         "required_runtime_hours": required if completed else None,
         "delivered_runtime_hours": delivered if completed else None,
         "runtime_fulfilment": (
@@ -530,19 +739,35 @@ def heater_cost(slots: tuple[ActualSlot, ...], settings: EvaluationSettings) -> 
         s.hours for s in usable
     )
 
-    def allocate(reverse: bool) -> tuple[float, float]:
-        remaining, result = energy, 0.0
-        for slot in sorted(usable, key=lambda s: float(s.cost), reverse=reverse):
-            supplied = min(remaining, settings.heater_kw * slot.hours)
-            result += supplied * float(slot.cost)
-            remaining -= supplied
-        return result, remaining
+    avg_kw = (
+        settings.heater_avg_kw
+        if settings.heater_avg_kw is not None
+        else settings.heater_kw
+    )
+    max_kw = (
+        settings.heater_max_kw
+        if settings.heater_max_kw is not None
+        else settings.heater_kw
+    )
 
-    best, missing = allocate(False)
-    worst, _ = allocate(True)
+    def allocate(reverse: bool) -> tuple[float, float, bool]:
+        remaining, result = energy, 0.0
+        ordered = sorted(usable, key=lambda s: float(s.cost), reverse=reverse)
+        for index, power in enumerate((avg_kw, max(0.0, max_kw - avg_kw))):
+            for slot in ordered:
+                supplied = min(remaining, power * slot.hours)
+                result += supplied * float(slot.cost)
+                remaining -= supplied
+            if index == 0:
+                above_average = remaining > EPSILON
+        return result, remaining, above_average
+
+    best, missing, above_average = allocate(False)
+    worst, _, _ = allocate(True)
     return {
         "status": "energy_exceeds_rated_capacity" if missing > EPSILON else "ok",
         "energy_kwh": energy,
+        "above_average_power": above_average,
         "cost": actual,
         "cost_per_kwh": actual / energy if energy > EPSILON else None,
         "day_average_cost": average,
@@ -581,7 +806,12 @@ def baseline_cost(
             if settings.baseline_start < settings.baseline_end
             else hour >= settings.baseline_start or hour < settings.baseline_end
         )
-        heater = min(remaining, settings.heater_kw * slot.hours) if allowed else 0.0
+        avg_kw = (
+            settings.heater_avg_kw
+            if settings.heater_avg_kw is not None
+            else settings.heater_kw
+        )
+        heater = min(remaining, avg_kw * slot.hours) if allowed else 0.0
         remaining -= heater
         net = float(slot.load) - float(slot.heater) + heater - float(slot.solar)
         baseline += net_cost(net, float(slot.cost), float(slot.credit))
@@ -747,12 +977,16 @@ def churn_metrics(writes: tuple[dict, ...], start: float, end: float) -> dict:
             if other["kind"] == "request"
         ):
             reverted += 1
+    repeated = sum(r.get("old") == r.get("value") for r in requests)
     return {
         "writes": len(requests),
+        "writes_per_day": len(requests) * 86400 / (end - start) if end > start else 0,
         "observed_limit_changes": sum(start <= r["time"] < end for r in changes),
         "reverted_within_15_minutes": reverted,
-        "repeated_requests": sum(r.get("old") == r.get("value") for r in requests),
-        "score": 100 * (1 - reverted / len(requests)) if requests else 100.0,
+        "repeated_requests": repeated,
+        "score": clipped(
+            100 * (1 - (reverted + 0.5 * repeated) / max(len(requests), 1))
+        ),
     }
 
 
@@ -763,9 +997,27 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
     battery = battery_value(slots, settings)
     plan = adherence(slots, settings)
     heater = heater_cost(slots, settings)
-    heater.update(heater_runs(evidence, settings))
+    heater_threshold_mismatch = (
+        evidence.heater_threshold_w is not None
+        and settings.heating_threshold_w != evidence.heater_threshold_w
+    )
+    if heater_threshold_mismatch:
+        if evidence.archived_heater_runs is None:
+            raise ValueError("archive_heater_run_metrics_missing")
+        heater.update(evidence.archived_heater_runs)
+    else:
+        heater.update(heater_runs(evidence, settings))
     safety = safety_metrics(evidence, settings)
-    churn = churn_metrics(evidence.writes, start, end)
+    below_archive_floor = (
+        evidence.phase_floor_a is not None
+        and settings.main_fuse_a - settings.phase_margin_a < evidence.phase_floor_a
+    )
+    if below_archive_floor and evidence.archived_safety is not None:
+        safety = evidence.archived_safety
+    first_seen = evidence.observer_first_seen
+    before_observer = first_seen is not None and end <= first_seen
+    partial_observer = first_seen is not None and start < first_seen < end
+    churn = churn_metrics(evidence.writes, max(start, first_seen or start), end)
     baseline = baseline_cost(slots, settings, evidence.timezone)
     exports = export_loss(slots, settings)
     benchmark = {"status": "missing_data", "value": None}
@@ -781,16 +1033,78 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
         benchmark = hindsight_benchmark(
             slots, settings, slots[0].soc_start, slots[-1].soc_end
         )
+    battery.setdefault("inventory_value_sek", None)
+    battery.setdefault("value_including_inventory", None)
+    benchmark.setdefault("value_including_inventory", None)
+    baseline.setdefault("battery_contribution", None)
+    baseline.setdefault("savings_without_battery_contribution", None)
     optimum = benchmark.get("value")
+    delta = battery.get("inventory_change_kwh")
+    average_price = price.get("time_weighted_cost")
+    inventory = None
+    if delta is not None and average_price is not None:
+        grid_charge = battery.get("grid_charge_kwh", 0)
+        p_charge = (
+            battery["charge_cost"] / grid_charge if grid_charge > 0 else average_price
+        )
+        sqrt_eta = math.sqrt(settings.efficiency)
+        inventory = (
+            delta * sqrt_eta * p_charge
+            if delta >= 0
+            else delta / sqrt_eta * average_price
+        )
+        battery["inventory_value_sek"] = inventory
+        battery["p_charge"] = p_charge
+        battery["value_including_inventory"] = battery["value"] + inventory
+        if optimum is not None:
+            benchmark["value_including_inventory"] = optimum + inventory
+        if baseline.get("net_cost") is not None:
+            baseline["battery_contribution"] = battery["value_including_inventory"]
+            baseline["savings"] = baseline["net_cost"] - (
+                baseline["actual_net_cost"] - inventory
+            )
+            baseline["savings_without_battery_contribution"] = (
+                baseline["savings"] - baseline["battery_contribution"]
+            )
+    usable_kwh = settings.capacity_kwh * (settings.max_soc - settings.min_soc) / 100
+    floor = settings.battery_score_floor_sek_per_kwh * usable_kwh
+    benchmark_with_inventory = benchmark.get("value_including_inventory")
+    actual_with_inventory = battery.get("value_including_inventory")
     capture = (
-        100 * battery["value"] / optimum
-        if optimum is not None
-        and optimum > EPSILON
-        and battery.get("value") is not None
+        100 * actual_with_inventory / benchmark_with_inventory
+        if actual_with_inventory is not None
+        and benchmark_with_inventory is not None
+        and benchmark_with_inventory > floor
         else None
     )
+    gap = (
+        max(0.0, optimum - battery["value"])
+        if optimum is not None and battery.get("value") is not None
+        else None
+    )
+    scale = (
+        max(benchmark_with_inventory, floor)
+        if benchmark_with_inventory is not None
+        else None
+    )
+    battery_score = (
+        clipped(100 * (1 - gap / scale)) if gap is not None and scale else None
+    )
+    battery["gap"] = gap
+    battery["score_scale"] = scale
     battery["capture_ratio_pct"] = capture
     flags = list(evidence.flags)
+    if below_archive_floor:
+        flags.append("phase_threshold_below_archive_floor")
+    if heater_threshold_mismatch:
+        flags.append("heater_threshold_archive_mismatch")
+    price = price_capture(slots, benchmark, heater)
+    if price.get("opportunity_fallback"):
+        flags.append("price_score_fallback")
+    if heater.get("above_average_power"):
+        flags.append("heater_above_average_power")
+    if partial_observer:
+        flags.append("partial_write_capture")
     if capture is not None and capture > 101:
         flags.append("battery_value_above_discrete_benchmark")
     if (
@@ -804,6 +1118,7 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
         role
         for role, quality in evidence.coverage.items()
         if quality.get("required", True)
+        and not (role == "write_capture" and before_observer)
         and (quality.get("coverage", 0) < 0.9 or not quality.get("resolution_ok", True))
     ]
     if not evidence.coverage:
@@ -817,7 +1132,11 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
                 - exports["loss"] / max(abs(battery["gross_discharge_value"]), EPSILON)
             )
         )
-        control = 0.5 * plan["score"] + 0.25 * churn["score"] + 0.25 * export_score
+        control = (
+            (0.5 * plan["score"] + 0.25 * export_score) / 0.75
+            if before_observer
+            else 0.5 * plan["score"] + 0.25 * churn["score"] + 0.25 * export_score
+        )
     heater_score = heater.get("score")
     if heater_score is None and (heater.get("required_runtime_hours") or 0) > EPSILON:
         heater_score = 100.0
@@ -825,17 +1144,7 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
         heater_score *= heater["runtime_fulfilment"]
     components = {
         "price": price.get("score"),
-        "battery": (
-            clipped(capture)
-            if capture is not None
-            else (
-                0.0
-                if optimum is not None
-                and optimum <= EPSILON
-                and (battery.get("value") or 0) < -EPSILON
-                else None
-            )
-        ),
+        "battery": battery_score,
         "heater": heater_score,
         "control": control,
     }
@@ -870,7 +1179,10 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
         if weighted and not inadequate
         else None
     )
-    if score is not None and safety["overload_minutes"] >= 1 - EPSILON:
+    if score is not None and any(
+        phase["minutes_above_fuse"] * 60 > settings.overload_cap_seconds
+        for phase in safety["phases"].values()
+    ):
         score = min(50.0, score)
     losses = []
     if safety["overload_minutes"] > 0:
@@ -893,15 +1205,18 @@ def evaluate_day(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
             losses.append((amount, f"{text}: {amount:.2f}"))
     if heater["runtime_capped"]:
         losses.append((math.inf, "Water-heater required runtime was capped"))
+    exclusions = exclusion_reasons(inadequate)
     return {
         "date": evidence.day,
         "status": "insufficient_data" if inadequate else "ok",
         "score": round(score, 2) if score is not None else None,
         "formula_version": FORMULA_VERSION,
+        "evidence_schema_version": evidence.evidence_schema_version,
         "duration_hours": (end - start) / 3600,
         "assumptions": asdict(settings),
         "data_quality": dict(evidence.coverage),
         "missing_required": sorted(set(inadequate)),
+        "exclusions": exclusions,
         "flags": flags,
         "recorder_totals": evidence.totals,
         "price_capture": price,
@@ -1006,6 +1321,12 @@ def aggregate_days(results: dict[str, dict], anchor: date, days: int) -> dict:
             bool(r["water_heater"]["runtime_capped"]) for r in scored
         ),
     }
+    formula_versions: dict[str, int] = {}
+    for row in scored:
+        version = str(row.get("formula_version", 1))
+        formula_versions[version] = formula_versions.get(version, 0) + 1
+    result["formula_versions"] = formula_versions
+    result["flags"] = ["mixed_formula_versions"] if len(formula_versions) > 1 else []
     groups = {
         "price_capture": ("import_kwh", "import_cost", "savings"),
         "battery": (

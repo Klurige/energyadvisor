@@ -422,14 +422,20 @@ def build_evidence(
             )
             for row in series.get("heater_switch", ())
         )
+    first_seen = journal.get("observer_first_seen")
+    capture_start = max(start, first_seen) if first_seen is not None else start
     capture = [
-        (max(start, row[0]), min(end, row[1]))
+        (max(capture_start, row[0]), min(end, row[1]))
         for row in journal.get("capture_segments", [])
-        if row[1] > start and row[0] < end
+        if row[1] > capture_start and row[0] < end
     ]
     coverage["write_capture"] = {
-        "coverage": union_minutes(capture) * 60 / (end - start),
-        "required": True,
+        "coverage": (
+            union_minutes(capture) * 60 / (end - capture_start)
+            if capture_start < end
+            else 0
+        ),
+        "required": first_seen is None or end > first_seen,
         "source": "observer_uptime",
     }
     heater_plans = dict(journal.get("heater_plans", {}))
@@ -480,4 +486,5 @@ def build_evidence(
             for r in hourly_series.get("import", ())
             if start <= r.start < end
         ),
+        observer_first_seen=first_seen,
     )

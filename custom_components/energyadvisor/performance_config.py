@@ -59,6 +59,12 @@ class EvaluationSettings:
     phase_margin_a: float = 2.0
     heating_threshold_w: float = 1190.0
     heater_kw: float = 1.2
+    heater_avg_kw: float | None = None
+    heater_max_kw: float | None = None
+    heater_power_source: str = "configured"
+    battery_score_floor_sek_per_kwh: float = 1.0
+    overload_cap_seconds: float = 0.0
+    archive_phase_floor_a: float = 12.0
     power_tolerance_w: float = 200.0
     soc_tolerance_pct: float = 10.0
     tariff_start: int = 6
@@ -129,8 +135,10 @@ def settings_schema(options: dict[str, Any]) -> vol.Schema:
         "step_kwh": (0.05, 2),
         "main_fuse_a": (1, 1000),
         "phase_margin_a": (0, 100),
+        "battery_score_floor_sek_per_kwh": (0.01, 10000),
+        "overload_cap_seconds": (0, 86400),
+        "archive_phase_floor_a": (0, 1000),
         "heating_threshold_w": (1, 100000),
-        "heater_kw": (0.01, 100),
         "power_tolerance_w": (1, 10000),
         "soc_tolerance_pct": (0.1, 100),
     }
@@ -138,6 +146,12 @@ def settings_schema(options: dict[str, Any]) -> vol.Schema:
         schema[vol.Optional(PREFIX + key, default=getattr(settings, key))] = vol.All(
             vol.Coerce(float), vol.Range(min=low, max=high)
         )
+    schema[
+        vol.Optional(
+            PREFIX + "heater_kw",
+            description={"suggested_value": options.get(PREFIX + "heater_kw")},
+        )
+    ] = vol.All(vol.Coerce(float), vol.Range(min=0.01, max=100))
     for key in ("tariff_start", "tariff_end", "baseline_start", "baseline_end"):
         schema[vol.Optional(PREFIX + key, default=getattr(settings, key))] = vol.All(
             vol.Coerce(int), vol.Range(min=0, max=24)

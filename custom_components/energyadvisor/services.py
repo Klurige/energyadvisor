@@ -134,7 +134,17 @@ def async_setup_performance_service(hass: HomeAssistant) -> None:
                 "Select an entry_id with loaded performance evaluation; specify entry_id if multiple entries are loaded."
             )
         day = call.data.get("date", dt_util.now().date() - timedelta(days=1))
+        rescore_only = call.data.get("rescore_only", False)
+        if call.data.get("all_archived", False):
+            if not rescore_only:
+                raise ServiceValidationError("all_archived requires rescore_only")
+            try:
+                return await matches[0].async_rescore_all()
+            except ValueError as err:
+                raise ServiceValidationError(str(err)) from err
         try:
+            if rescore_only:
+                return await matches[0].async_evaluate(day, rescore_only=True)
             return await matches[0].async_evaluate(day)
         except ValueError as err:
             raise ServiceValidationError(str(err)) from err
@@ -147,6 +157,8 @@ def async_setup_performance_service(hass: HomeAssistant) -> None:
             {
                 vol.Optional("date"): cv.date,
                 vol.Optional("entry_id"): cv.string,
+                vol.Optional("rescore_only", default=False): cv.boolean,
+                vol.Optional("all_archived", default=False): cv.boolean,
             }
         ),
         supports_response=SupportsResponse.OPTIONAL,

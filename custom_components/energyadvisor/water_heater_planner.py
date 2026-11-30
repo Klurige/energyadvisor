@@ -31,8 +31,8 @@ Observation quality rules
 -------------------------
 - Maximum allowed sample gap: 45 minutes.
 - Minimum daily coverage: 90%.
-Coverage treats each gap as "known" for at most 45 minutes; extra time counts
-as missing. Days below thresholds are excluded from learning.
+Gaps of at most 45 minutes are known; longer gaps are entirely missing.
+Days below thresholds are excluded from learning.
 """
 
 from __future__ import annotations
@@ -86,6 +86,72 @@ class ThresholdResult:
     sample_count: int
     low_mean_w: float | None = None
     high_mean_w: float | None = None
+
+
+@dataclass(frozen=True)
+class PowerModel:
+    average_w: float
+    max_w: float
+    status: str
+    low_stage_below_threshold: bool
+
+
+def duration_weighted_percentile(
+    intervals: Sequence[tuple[float, float]], fraction: float
+) -> float:
+    """Return the lower, non-interpolated duration-weighted percentile."""
+    target = sum(duration for _, duration in intervals) * fraction
+    cumulative = 0.0
+    for power, duration in sorted(intervals):
+        cumulative += duration
+        if cumulative >= target:
+            return power
+    raise ValueError("A percentile requires positive interval durations")
+
+
+def heating_power_model(
+    samples: Sequence[tuple[datetime, float]],
+    now: datetime,
+    fallback_w: float,
+    on_threshold_w: float,
+    otsu_threshold_w: float | None,
+) -> PowerModel:
+    """Measure sustained heating power, excluding each switch-on transient."""
+    intervals: list[tuple[float, float]] = []
+    segment_start: float | None = None
+    rows = list(samples)
+    if rows and rows[-1][0] < now:
+        rows.append((now, -1.0))
+    for (begin, power), (end, _) in zip(rows, rows[1:]):
+        start, finish = begin.timestamp(), end.timestamp()
+        if (
+            finish <= start
+            or finish - start > MAX_GAP.total_seconds()
+            or not math.isfinite(power)
+            or power <= on_threshold_w
+        ):
+            if finish > start:
+                segment_start = None
+            continue
+        if segment_start is None:
+            segment_start = start
+        duration = max(0.0, finish - max(start, segment_start + 30))
+        if duration:
+            intervals.append((power, duration))
+    total = sum(duration for _, duration in intervals)
+    below = (
+        sum(duration for power, duration in intervals if power < otsu_threshold_w)
+        if otsu_threshold_w is not None
+        else 0.0
+    )
+    low_stage = total > 0 and below / total > 0.1
+    if total < 3 * 3600:
+        return PowerModel(
+            fallback_w, fallback_w, "fallback_insufficient_heating_time", low_stage
+        )
+    average = sum(power * duration for power, duration in intervals) / total
+    maximum = duration_weighted_percentile(intervals, 0.95)
+    return PowerModel(average, maximum, "learned", low_stage)
 
 
 @dataclass(frozen=True)

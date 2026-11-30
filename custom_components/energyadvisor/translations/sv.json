@@ -173,6 +173,7 @@
         "data": {
           "water_heater_power_entity": "Varmvattenberedarens effektsensor",
           "water_heater_power_w": "Varmvattenberedarens märkeffekt",
+          "power_model_on_threshold_w": "Effektmodellens värmetröskel (W)",
           "water_heater_max_hours": "Varmvattenberedarens initiala återladdningstid",
           "bathroom_humidity_entity": "Badrummets luftfuktighetssensor"
         },
@@ -260,6 +261,9 @@
           "performance_step_kwh": "SoC-steg för jämförelsen (kWh)",
           "performance_main_fuse_a": "Huvudsäkring (A)",
           "performance_phase_margin_a": "Fasmarginal (A)",
+          "performance_battery_score_floor_sek_per_kwh": "Batteripoängens golv (valuta/kWh)",
+          "performance_overload_cap_seconds": "Fördröjning för överlasttak (sekunder)",
+          "performance_archive_phase_floor_a": "Arkivets lägsta fasström (A)",
           "performance_heating_threshold_w": "Beredaren värmer över (W)",
           "performance_heater_kw": "Beredarens märkeffekt (kW)",
           "performance_power_tolerance_w": "Tolerans för effektriktning (W)",
@@ -492,6 +496,7 @@
         "data": {
           "water_heater_power_entity": "Varmvattenberedarens effektsensor",
           "water_heater_power_w": "Varmvattenberedarens märkeffekt",
+          "power_model_on_threshold_w": "Effektmodellens värmetröskel (W)",
           "water_heater_max_hours": "Varmvattenberedarens initiala återladdningstid",
           "bathroom_humidity_entity": "Badrummets luftfuktighetssensor"
         },
@@ -535,6 +540,13 @@
   "entity": {
     "sensor": {
       "performance": { "name": "Total energieffektivitet" },
+      "performance_stat_daily_savings": { "name": "Daglig besparing" },
+      "performance_stat_battery_score": { "name": "Batteripoäng" },
+      "performance_stat_price_score": { "name": "Prispoäng" },
+      "performance_stat_max_phase_current": { "name": "Högsta fasström" },
+      "performance_stat_tariff_window_peak": { "name": "Effekttopp i tariffönstret" },
+      "performance_stat_export_loss": { "name": "Exportförlust" },
+      "performance_stat_inverter_writes": { "name": "Växelriktarskrivningar" },
       "grid_resale": {
         "name": "Återexporterad nätenergi"
       },

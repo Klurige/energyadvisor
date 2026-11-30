@@ -177,6 +177,7 @@
         "data": {
           "water_heater_power_entity": "Water heater power sensor",
           "water_heater_power_w": "Water heater rated power",
+          "power_model_on_threshold_w": "Power-model heating threshold (W)",
           "water_heater_max_hours": "Water heater initial refill hours",
           "bathroom_humidity_entity": "Bathroom humidity sensor"
         },
@@ -260,6 +261,9 @@
           "performance_step_kwh": "Benchmark SoC step (kWh)",
           "performance_main_fuse_a": "Main fuse (A)",
           "performance_phase_margin_a": "Phase safety margin (A)",
+          "performance_battery_score_floor_sek_per_kwh": "Battery score floor (currency/kWh)",
+          "performance_overload_cap_seconds": "Overload cap delay (seconds)",
+          "performance_archive_phase_floor_a": "Archive phase current floor (A)",
           "performance_heating_threshold_w": "Heater active above (W)",
           "performance_heater_kw": "Heater rated power (kW)",
           "performance_power_tolerance_w": "Direction tolerance (W)",
@@ -501,6 +505,7 @@
         "data": {
           "water_heater_power_entity": "Water heater power sensor",
           "water_heater_power_w": "Water heater rated power",
+          "power_model_on_threshold_w": "Power-model heating threshold (W)",
           "water_heater_max_hours": "Water heater initial refill hours",
           "bathroom_humidity_entity": "Bathroom humidity sensor"
         },
@@ -536,6 +541,13 @@
   "entity": {
     "sensor": {
       "performance": { "name": "Overall energy-use efficiency" },
+      "performance_stat_daily_savings": { "name": "Daily savings" },
+      "performance_stat_battery_score": { "name": "Battery score" },
+      "performance_stat_price_score": { "name": "Price score" },
+      "performance_stat_max_phase_current": { "name": "Maximum phase current" },
+      "performance_stat_tariff_window_peak": { "name": "Tariff-window peak" },
+      "performance_stat_export_loss": { "name": "Export loss" },
+      "performance_stat_inverter_writes": { "name": "Inverter writes" },
       "grid_resale": {
         "name": "Grid energy re-exported"
       },

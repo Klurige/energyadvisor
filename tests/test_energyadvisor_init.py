@@ -308,6 +308,26 @@ async def test_registry_migration_removes_only_retired_evaluation_entities(
         assert registry.async_get(entity.entity_id) == entity
 
 
+async def test_new_performance_statistics_survive_registry_migration(hass):
+    from custom_components.energyadvisor.sensor.performance import STATISTICS
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="statistics")
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    entities = [
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            build_sensor_unique_id(entry, "performance_stat_" + definition[0]),
+            config_entry=entry,
+        )
+        for definition in STATISTICS
+    ]
+    await _async_migrate_entity_registry(hass, entry)
+    await _async_migrate_entity_registry(hass, entry)
+    assert all(registry.async_get(entity.entity_id) == entity for entity in entities)
+
+
 async def test_async_setup_entry_stores_runtime_data_and_registers_reload_listener(
     hass,
 ):

@@ -45,6 +45,7 @@ from ..const import (
     CONF_WATER_HEATER_MAX_HOURS,
     CONF_WATER_HEATER_POWER_ENTITY,
     CONF_WATER_HEATER_POWER_W,
+    CONF_POWER_MODEL_ON_THRESHOLD_W,
     DOMAIN,
     PREFERRED_SENSOR_ENTITY_IDS,
     build_sensor_unique_id,
@@ -55,6 +56,7 @@ from ..water_heater_planner import (
     ROLLING_WINDOW_DAYS,
     DailyObservation,
     HeatingWindow,
+    PowerModel,
     PlannedSlot,
     SchedulePlan,
     ThresholdResult,
@@ -63,6 +65,7 @@ from ..water_heater_planner import (
     compute_max_hours_adequacy,
     derive_thresholds,
     estimate_runtime,
+    heating_power_model,
     planning_window_start,
     plan_state_at,
 )
@@ -166,7 +169,10 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         self._power_samples: deque[tuple[datetime, float]] = deque()
         self._humidity_samples: deque[tuple[datetime, float]] = deque()
         self._heating_windows: dict[date, HeatingWindow] = {}
-        self._peak_power_w: float | None = None
+        fallback = float(entry.options.get(CONF_WATER_HEATER_POWER_W) or 0.0)
+        self._power_model = PowerModel(
+            fallback, fallback, "fallback_insufficient_heating_time", False
+        )
         self._samples_store: Store[dict[str, Any]] | None = None
         self._plan_lock = asyncio.Lock()
         self._removed = False
@@ -237,6 +243,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
                 )
             )
 
+        await self._async_update_power_model()
         self._reschedule_slot_boundaries()
         self._refresh_state_only()
         self._request_plan_if_needed()
@@ -255,7 +262,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             "t": [round(ts.timestamp(), 1) for ts, _value in self._power_samples],
             "v": [value for _ts, value in self._power_samples],
             "power_entity": self._entry.options.get(CONF_WATER_HEATER_POWER_ENTITY),
-            "peak_power_w": self._peak_power_w,
+            "power_model_version": 2,
             "humidity_entity": self._entry.options.get(CONF_BATHROOM_HUMIDITY_ENTITY),
             "humidity_t": [
                 round(ts.timestamp(), 1) for ts, _ in self._humidity_samples
@@ -394,9 +401,6 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             self._set_power_samples(
                 zip(stored_samples.get("t", []), stored_samples.get("v", [])), tz
             )
-            peak = self._parse_float(stored_samples.get("peak_power_w"))
-            if peak is not None:
-                self._record_power_peak(peak)
             for row in stored_samples.get("windows", []):
                 try:
                     start = datetime.fromtimestamp(float(row["start"]), tz)
@@ -621,17 +625,8 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             # The clock went backwards; keep the samples ordered by time.
             return
         self._power_samples.append((ts, value))
-        self._record_power_peak(value)
         self._prune_power_samples(ts)
         self._schedule_samples_save()
-
-    def _record_power_peak(self, value: float) -> None:
-        if (
-            math.isfinite(value)
-            and value > 0
-            and (self._peak_power_w is None or value > self._peak_power_w)
-        ):
-            self._peak_power_w = value
 
     def _prune_power_samples(self, now: datetime) -> None:
         cutoff = now - SAMPLE_RETENTION
@@ -642,8 +637,21 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
     def _set_power_samples(self, rows: Any, tz: Any) -> None:
         """Replace the samples with valid ``(timestamp, value)`` rows, sorted."""
         self._power_samples = self._parse_samples(rows, tz)
-        for _ts, value in self._power_samples:
-            self._record_power_peak(value)
+
+    async def _async_update_power_model(self) -> None:
+        samples = list(self._power_samples)
+        now = dt_util.now()
+        thresholds = await self.hass.async_add_executor_job(
+            derive_thresholds, [value for _, value in samples]
+        )
+        self._power_model = await self.hass.async_add_executor_job(
+            heating_power_model,
+            samples,
+            now,
+            float(self._entry.options.get(CONF_WATER_HEATER_POWER_W) or 0.0),
+            self._power_model_on_threshold_w,
+            thresholds.active_heating_w,
+        )
 
     @staticmethod
     def _parse_samples(rows: Any, tz: Any) -> deque[tuple[datetime, float]]:
@@ -665,6 +673,11 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             self._samples_store.async_delay_save(
                 self._samples_store_data, SAMPLES_SAVE_DELAY_S
             )
+
+    @property
+    def _power_model_on_threshold_w(self) -> float:
+        value = self._entry.options.get(CONF_POWER_MODEL_ON_THRESHOLD_W)
+        return float(value) if value is not None else 300.0
 
     def _capture_current_humidity_state(self) -> None:
         entity_id = self._entry.options.get(CONF_BATHROOM_HUMIDITY_ENTITY)
@@ -733,6 +746,16 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             return
         self._thresholds = thresholds
         self._observations = observations
+        self._power_model = await self.hass.async_add_executor_job(
+            heating_power_model,
+            list(self._power_samples),
+            now,
+            float(self._entry.options.get(CONF_WATER_HEATER_POWER_W) or 0.0),
+            self._power_model_on_threshold_w,
+            thresholds.active_heating_w,
+        )
+        if self._removed:
+            return
 
         power_w = self._effective_power_w
         configured_hours = float(
@@ -895,9 +918,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
 
     @property
     def _effective_power_w(self) -> float:
-        if self._peak_power_w is not None:
-            return self._peak_power_w
-        return float(self._entry.options.get(CONF_WATER_HEATER_POWER_W, 0.0))
+        return self._power_model.average_w
 
     @property
     def diagnostic_attributes(self) -> dict[str, Any]:
@@ -930,8 +951,15 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             "total_expected_schedule_cost": (
                 self._plan.expected_cost if self._plan else 0.0
             ),
-            "learned_peak_power_w": self._peak_power_w,
+            "learned_peak_power_w": max(
+                (value for _, value in self._power_samples if value > 0),
+                default=None,
+            ),
             "effective_power_w": self._effective_power_w,
+            "average_heating_power_w": self._power_model.average_w,
+            "max_heating_power_w": self._power_model.max_w,
+            "power_model_status": self._power_model.status,
+            "low_stage_below_threshold": self._power_model.low_stage_below_threshold,
             "historical_sample_count": self._historical_samples,
             "runtime_percentile": self._runtime_percentile,
             "last_calculation_time": (

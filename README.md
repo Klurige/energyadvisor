@@ -248,8 +248,11 @@ options.
 | `min_soc`, `max_soc` | Existing battery bounds, otherwise 5% / 100% |
 | `efficiency`, `step_kwh` | 0.90 round-trip efficiency; approximately 0.25-kWh stored-energy states |
 | `main_fuse_a`, `phase_margin_a` | 20 A; 2 A (warning threshold 18 A) |
+| `overload_cap_seconds` | 0 seconds above the main fuse before the score is capped |
+| `archive_phase_floor_a` | 12 A; phase intervals above this floor are saved for rescoring |
+| `battery_score_floor_sek_per_kwh` | 1.0 currency units per usable battery kWh |
 | `heating_threshold_w` | Heating when power is greater than 1190 W |
-| `heater_kw` | Existing heater rated power, otherwise 1.2 kW; verify this against the real heater |
+| `heater_kw` | Optional explicit override for both average and maximum heater power; otherwise learned values, then `water_heater_power_w` |
 | `power_tolerance_w`, `soc_tolerance_pct` | 200 W deadband; SoC MAE of 10 percentage points gives zero SoC adherence credit |
 | `tariff_start`, `tariff_end`, `tariff_weekdays` | 06:00 inclusive to 20:00 exclusive; `[0,1,2,3,4]` (Monday=0) |
 | `baseline_start`, `baseline_end` | Fixed heater window 00:00–04:00; crossing midnight is supported |
@@ -274,8 +277,8 @@ Let `I[t]`, `c[t]` and `r[t]` be imported kWh, import cost and export credit.
 | Spread and cycles | Battery value / discharged AC kWh. Equivalent full cycles use average stored-energy charge/discharge throughput divided by the configured usable SoC window. |
 | Efficiency estimate | `(discharged_AC + change_in_stored_energy * sqrt(configured_efficiency)) / charged_AC`. This is an inventory-corrected estimate, not a laboratory measurement; implausible values are flagged, not clamped. |
 | Hindsight benchmark | A separate pure-Python DP minimizes net grid cost using actual load, solar and prices, strict AC power/SoC limits, symmetric efficiency, and the same measured midnight start/end inventory. Optimum is on the discretized grid (which also includes both endpoints); it is not a continuous optimum. No scipy or other dependency is added. |
-| Battery capture | Actual battery value / optimal value. No meaningful positive optimum means not applicable. Ratios above 100% remain visible and are flagged; only score contributions are clipped. |
-| Baseline / daily savings | Remove battery flows, retain actual non-heater demand and solar, and run the same daily heater energy in the fixed baseline window at rated power. Daily savings = baseline net cost minus actual import cost net of export credit. An energy amount that cannot fit is flagged, not silently discarded. |
+| Battery capture | Inventory-adjusted actual value / inventory-adjusted optimum, reported only when the optimum exceeds the score floor. The battery score instead uses the non-negative hindsight gap divided by the greater of the adjusted optimum and the floor. |
+| Baseline / daily savings | Remove battery flows, retain actual non-heater demand and solar, and run the same heater energy in the fixed baseline window at average heater power. `battery_contribution` is battery value including inventory; `savings` is baseline net cost minus actual net cost plus inventory value; `savings_without_battery_contribution` is `savings - battery_contribution`. Daily-savings aggregates use `savings`. An energy amount that cannot fit is flagged. |
 | Adherence | Fraction of observed slots whose average signed battery power matches the mode within its direction/deadband and hardware limits. Being at the target/floor or having no net demand permits idle operation. Modes contain no watt setpoint, so exact commanded-power tracking is not asserted. End-slot SoC MAE uses the published target. |
 | Heater | Actual cost/kWh versus day average and the cheapest feasible slots for the same energy; required, scheduled, enabled and actively heating runtime; `runtime_capped`; pauses and overrides. |
 | Heater runs | Contiguous planned slots form a run, including pauses/resumes. Midnight–midnight energy accounting is separate from required/delivered runtime for **20:00–20:00 planning windows ending on that day**. A power drop while the switch stays on is a *probable* thermostat cut-out, not proof of tank temperature. |
@@ -298,7 +301,7 @@ intervention, a phase-guard trip, or a full tank.
 
 ### Overall energy-use efficiency sensor
 
-Evaluation exposes **one sensor**, `sensor.energy_advisor_performance`, named
+Evaluation exposes `sensor.energy_advisor_performance`, named
 **Overall energy-use efficiency**. Its state is an overall 0–100 score, displayed
 as a percentage, combining price capture, battery value, water heating and control
 quality. It is a **diagnostic entity**. It is **not the battery's round-trip efficiency** or a physical
@@ -313,27 +316,33 @@ limit; the overall score retains long-term statistics (`state_class: measurement
 
 The default score consists of:
 
-- **40% price capture:** 50 at the day-average cost, linearly rising to 100 at
-  the cheapest price or falling to 0 at the most expensive price; flat prices
-  are neutral. No imports means not applicable.
-- **30% battery:** capture ratio clipped to 0–100.
+- **40% price capture:** 50 at day-average import cost. Positive savings are
+  scaled by the sum of non-negative battery and heater opportunities, with a
+  1-unit floor. Negative savings retain the previous most-expensive-price
+  denominator. If the opportunities are unavailable, the old formula is used
+  and `price_score_fallback` is flagged.
+- **30% battery:** `100 * (1 - gap / max(inventory_adjusted_optimum, floor))`,
+  clipped to 0–100. The floor is usable battery kWh times the configured floor.
+  Inventory gain is valued at the grid-charge price after discharge losses;
+  inventory loss is valued at the day-average price including charge losses.
 - **15% heater:** 100 at the cheapest feasible same-energy schedule, 0 at the
   most expensive, multiplied by required-runtime fulfilment. Probable thermostat
   satisfaction avoids penalizing thermostat-limited runtime.
 - **15% control:** adherence 50% (equal direction/SoC contributions),
-  non-reverted request fraction 25%, and export-loss quality 25%. Export quality
+  churn quality 25%, and export-loss quality 25%. Churn penalizes reversals
+  and half of repeated requests. Export quality
   is `100 * (1 - export_loss / abs(gross_battery_discharge_value))`, clipped to
   0–100, with zero loss giving full credit.
 
-**One or more minutes above the main fuse caps the daily score at 50.**
+**More than `overload_cap_seconds` above the main fuse caps the daily score at 50.**
 Genuinely inapplicable components are excluded and remaining weights normalized;
 missing required evidence is never treated as inapplicable or neutral.
 
-Savings, battery capture and efficiency, phase currents, tariff peaks, export
-losses and inverter writes are report attributes, not separate evaluation
-entities. On upgrade, the six separate evaluation entities from earlier versions
-are removed automatically; the overall sensor keeps its identity and existing
-planner/heater entities are unchanged. Seven-/30-day
+Seven enabled diagnostic sensors expose yesterday's daily savings, battery score,
+price score, maximum phase current, tariff-window peak, export loss and inverter
+writes for long-term statistics. Statistics start when those sensors exist;
+historical statistics are not imported. The overall sensor keeps its identity
+and existing planner/heater entities are unchanged. Seven-/30-day
 figures show included/excluded calendar days. Scored-day money, energy and counts
 are summed, ratios are recomputed from their denominators, scores are averaged,
 and peaks use maxima. Independently recoverable Recorder totals are also exposed
@@ -348,21 +357,25 @@ inputs. Historical energy/current totals can still appear in the report and
 rolling attributes even when a day cannot be scored. Backfill cannot recover
 unrecorded service calls or excluded plan attributes, and hourly totals cannot
 replace quarter-hour evidence. In particular, observed inverter-write coverage
-requires the observer to have run for at least 90% of the evaluated day.
-With all required inputs recorded, expect the first overall score at **00:20
-after the first complete monitored day**, not necessarily the morning after
-installation. Restarting or backfilling does not bypass the quality checks.
+requires the observer to have run for at least 90% of the applicable period.
+For days before the observer first ran, churn is excluded and the remaining
+control weights are renormalized. On the first partial day, coverage and churn
+start at first capture and `partial_write_capture` is flagged. Other required
+inputs remain mandatory.
 
 Recorder reads and calculations run off the event loop. Reports and bounded
 observer evidence survive restarts in
 `.storage/energyadvisor.performance.<entry_id>`: 400 days of daily results and
-35 days of prices/plans/write evidence. Re-evaluating a date replaces that date,
+35 days of prices/plans/write evidence. Compact per-day evidence is also saved
+for 400 days in `.storage/energyadvisor.performance_evidence.<entry_id>`,
+with delayed saves and a final save on stop. Both stores are included in Home
+Assistant backups. Re-evaluating a date replaces that date,
 never adds another copy. Historical evaluations update stored reports and rolling
 figures without replacing yesterday's sensor values or backdating Recorder states.
 
 Recorder must include the input entities, price sensor, battery mode, heater
 schedule and heater diagnostics. Retain raw history for at least 31 days if you
-want detailed 30-day re-evaluation. Five-minute statistics can recover interval
+want detailed 30-day re-evaluation for days not already archived. Five-minute statistics can recover interval
 energy after counter resets; raw cumulative readings use bounded interpolation
 (positive-energy gaps over 45 minutes are rejected). Current/power/switch histories
 are interpreted as states persisting until changed or explicitly unavailable.
@@ -379,7 +392,7 @@ Unavailable write-capture history is not interpreted as zero historical writes.
 They can recover energy totals, current maxima and hourly import peaks, but not
 quarter-hour price capture, exact overload minutes, plan adherence, heater causes
 or inverter requests. Those metrics cannot honestly be backfilled after their
-evidence has been purged. Existing large schedule arrays are excluded from
+evidence has been purged unless the day was archived. Existing large schedule arrays are excluded from
 Recorder; the new observer retains the necessary evidence going forward without
 changing those existing sensors.
 
@@ -392,15 +405,25 @@ data:
   # entry_id: your_config_entry_id  # only needed with multiple loaded entries
 ```
 
-Omit `date` for yesterday. The domain is **`energyadvisor`**, consistent with
-existing services, not `energy_advisor`. A service response returns the report;
-repeat once per date to backfill up to 30 days (or older dates while evidence
-exists). For 2026-11-27, compare `recorder_totals.import` with approximately
-**60.5 kWh**, `charge`/`discharge` with approximately **15 kWh each**, and
-`safety.max_phase_current_a` with approximately **22.5 A on L3**. These are
-installation sanity checks, not hard-coded expectations. Inspect data-quality
-flags before comparing costs or scores; a recovered maximum alone cannot
-establish that an overload lasted a minute.
+Tick **Return response**. Omit `date` for yesterday. To re-score without
+Recorder, add `rescore_only: true`; add `all_archived: true` to queue every
+archived date. Results record their source, formula and evidence schema versions.
+Outdated formulas with supported archives are rescored in the background after
+startup catch-up; unsupported archives are flagged and left unchanged. Rolling
+aggregates report `formula_versions` and flag `mixed_formula_versions`.
+
+The overall sensor's `day_status_summary` classifies the last 30 days as
+`scored_from_recorder`, `scored_from_archive`, `insufficient_data`, or
+`unrecoverable`. `exclusions` lists the reasons for excluded dates. An
+unrecoverable day has neither usable Recorder data nor an archive; the reason
+distinguishes `outside_recorder_retention` from `not_recorded`. If a new fuse or
+margin threshold falls below the archived phase floor, the previous phase
+metrics are retained and `phase_threshold_below_archive_floor` is flagged.
+Heater-power evidence is stored as intervals classified against the evaluation's
+heating threshold, not as the original power readings. If a rescore uses a
+different threshold, the previous heater-run metrics are retained and
+`heater_threshold_archive_mismatch` is flagged; heater energy and cost are still
+rescored from the archived slot data.
 
 ## Usage
 - The integration adds the price sensor, the compact levels sensor, one battery charge mode sensor and its compact diagnostic sensor, one water-heater schedule binary sensor and its diagnostic sensor, one optional household Load forecast sensor, one optional Heating forecast sensor, one optional solar forecast sensor, and one service. The default entity ids for the first config entry are `sensor.energy_advisor_price`, `sensor.energy_advisor_compact_levels`, `sensor.energy_advisor_battery_charge_mode`, `sensor.energy_advisor_compact_battery_modes`, `binary_sensor.energy_advisor_waterheater`, `sensor.energy_advisor_water_heater_diagnostics`, `sensor.energy_advisor_load_forecast` when the household meter is configured, `sensor.energy_advisor_heating_forecast` when the heating power sensor and the weather entity are configured, and `sensor.energy_advisor_solar_forecast` when both solar forecast inputs are configured. Additional config entries receive numeric suffixes such as `sensor.energy_advisor_price_2`.
@@ -636,10 +659,10 @@ See [docs/heatingforecast.md](docs/heatingforecast.md) for the model, the inputs
 - **Learning model:** Separate shower/no-shower models use the 95th percentile of complete 20:00-to-20:00 windows over 30 days. The configured initial hours are used below 10 matching windows, blended from 10 to 20, and replaced by the learned estimate at 20. The larger category estimate is used because showers can occur after planning.
 - **Shower detection:** A humidity rise of at least 10 percentage points over a one-hour baseline, sustained for 5 minutes. Missing or poorly covered humidity is unknown, not no-shower.
 - **Safety:** A completed cycle is inferred when power remains low for at least 5 minutes during a recommended ON period. Truncated or poorly covered windows do not train the model. The initial safety limit can rise after 20 complete matching windows, up to 24 hours unless configured higher. An external interruption during an ON period can resemble a thermostat stop.
-- **Power learning:** The highest positive finite power reading in watts replaces the configured power for future plan cost estimates, even if lower. It persists across restarts and resets when the power sensor changes. Positive standby readings and unusually high spikes can skew the peak.
+- **Power learning:** The time-weighted average of sustained heating is used for future plan costs after at least three hours of heating, with the first 30 seconds of each segment excluded. A duration-weighted 95th percentile supplies the maximum.
 - **Threshold detection:** Deterministic histogram+Otsu split over the rolling window power distribution; non-heating and active-heating thresholds are derived from cluster means with hysteresis. If confidence is insufficient (samples, cluster balance, or separation), affected observations are excluded and diagnostics expose the reason.
 - **Observation quality:** Max gap 45 minutes and min coverage 90% for each sensor; invalid/incomplete windows are excluded and counted diagnostically.
-- **Storage:** Power and humidity samples, recent ON-slot history and the lifetime power peak are kept in `.storage/energyadvisor.water_heater_samples.<entry_id>` and written at most every 10 minutes and on shutdown. The current plan and window observations are kept in the restore state.
+- **Storage:** Power and humidity samples and recent ON-slot history are kept in `.storage/energyadvisor.water_heater_samples.<entry_id>` and written at most every 10 minutes and on shutdown. The current plan and window observations are kept in the restore state.
 - **Future improvements (not implemented):** solar-production forecasts, weather adjustments, seasonal models, advanced occupancy prediction, and Saturday afternoon replenishment planning.
 
 ### `sensor.energy_advisor_water_heater_diagnostics`
@@ -655,8 +678,11 @@ See [docs/heatingforecast.md](docs/heatingforecast.md) for the model, the inputs
 | `selected_runtime_category` | Learning category used, such as `shower` or `no_shower`. |
 | `shower_detected_today` | Whether a shower was detected in the previous completed planning window. |
 | `total_expected_schedule_cost` | Expected electricity cost of the selected schedule. |
-| `learned_peak_power_w` | Highest positive power reading in watts, or `null` before one is observed. |
-| `effective_power_w` | Learned peak or configured starting power, used for future plan costs. |
+| `learned_peak_power_w` | Raw maximum within the retained 32-day sample window; deprecated, to be removed in the next minor version. |
+| `average_heating_power_w` / `max_heating_power_w` | Duration-weighted heating average and 95th-percentile power, or the configured fallback. |
+| `power_model_status` | `learned` or `fallback_insufficient_heating_time`. |
+| `low_stage_below_threshold` | More than 10% of model heating time is below the Otsu active threshold used for runtime learning. |
+| `effective_power_w` | Same as `average_heating_power_w`, used for future plan costs. |
 | `historical_sample_count` | Number of historical runtime samples used by the estimate. |
 | `runtime_percentile` | Runtime percentile used for the demand estimate. |
 | `last_calculation_time` | Local time of the latest planning calculation. |

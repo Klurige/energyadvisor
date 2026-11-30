@@ -18,7 +18,8 @@ hours and keeps that plan fixed. Its state is `on` during a planned slot and
 |---|---|---|
 | Water heater power sensor | `water_heater_power_entity` | Learning how long the heater runs each day |
 | Bathroom humidity sensor | `bathroom_humidity_entity` | Detects sustained humidity rises associated with showers |
-| Water heater rated power (W) | `water_heater_power_w` | Starting value for expected plan cost until a positive power reading is observed |
+| Water heater rated power (W) | `water_heater_power_w` | Fallback power for expected plan cost until enough heating time is observed |
+| Power model ON threshold (W) | `power_model_on_threshold_w` | Heating detection for the power model; default 300 W |
 | Initial refill hours | `water_heater_max_hours` | Starting runtime estimate and safety cap |
 | Water heater active sensor (optional) | `water_heater_active_entity` | Refreshes the state when the heater switches |
 
@@ -43,12 +44,18 @@ slot, at full precision).
   capped at the effective safety limit, and the cheapest slots in the window are
   chosen. `plan_incomplete_reason` is `runtime_capped` when the cap applied and
   `insufficient_slots` when there were not enough prices.
-- **Power:** the highest positive finite power reading in watts replaces the
-  configured starting value for the expected cost of future plans, even when
-  it is lower than the configured value. The peak survives sample expiry and
-  restarts, and resets if the configured power sensor changes. The current
-  plan remains fixed. A positive standby reading can temporarily be the peak
-  until the heater runs; a spurious high reading can permanently inflate it.
+- **Power:** the time-weighted average of heating power estimates expected plan
+  cost. Samples above `power_model_on_threshold_w` are held until the next
+  sample only when the gap is at most 45 minutes. The first 30 seconds of each
+  heating segment are excluded. At least three hours of remaining heating time
+  are required; otherwise the configured power is used. The maximum is the
+  duration-weighted 95th percentile, without interpolation.
+  `average_heating_power_w`, `max_heating_power_w` and `power_model_status` are
+  diagnostic attributes; `effective_power_w` equals the average.
+  `learned_peak_power_w` is the raw 32-day maximum, deprecated and scheduled for
+  removal in the next minor version. A `low_stage_below_threshold` diagnostic
+  warns when more than 10% of heating time falls below the separate Otsu runtime
+  threshold. Recalculation does not alter an already fixed plan.
 
 ---
 
@@ -104,7 +111,7 @@ precaution, not a guarantee of hot water after an unusually heavy shower.
   with the number of samples. Only the slot selection runs on the event loop.
 - Samples are kept in time order, so dropping old ones costs nothing per new
   sample.
-- Samples, the lifetime power peak and the recent ON-slot history are saved in `.storage/energyadvisor.water_heater_samples.<entry_id>`,
+- Samples and the recent ON-slot history are saved in `.storage/energyadvisor.water_heater_samples.<entry_id>`,
   at most every 10 minutes and when Home Assistant stops. Older versions kept
   them in the restore state; they are moved to the store on the first start.
 - The current plan and window observations are kept in

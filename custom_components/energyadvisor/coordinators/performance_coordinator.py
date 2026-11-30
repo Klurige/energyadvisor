@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timedelta
+import json
 import logging
 import sqlite3
 from typing import TYPE_CHECKING
@@ -52,7 +54,16 @@ else:
 
 
 from ..const import DOMAIN
-from ..performance import aggregate_days, evaluate_day, finite
+from ..performance import (
+    DayEvidence,
+    FORMULA_VERSION,
+    HEATER_RUN_FIELDS,
+    aggregate_days,
+    day_bounds,
+    evaluate_day,
+    exclusion_reasons,
+    finite,
+)
 from ..performance_config import EvaluationSettings, PREFIX, source_entities
 from ..performance_history import build_evidence, load_recorder
 
@@ -94,6 +105,10 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         self._store: Store[dict] = Store(
             hass, STORE_VERSION, f"{DOMAIN}.performance.{entry.entry_id}"
         )
+        self._evidence_store: Store[dict] = Store(
+            hass, STORE_VERSION, f"{DOMAIN}.performance_evidence.{entry.entry_id}"
+        )
+        self._archives: dict[str, dict] = {}
         self._state: dict = {
             "results": {},
             "prices": {},
@@ -102,6 +117,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             "writes": [],
             "contexts": {},
             "capture_segments": [],
+            "observer_first_seen": None,
         }
         self._lock = asyncio.Lock()
         self._unsubscribers = []
@@ -113,6 +129,17 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         restored = await self._store.async_load()
         if restored:
             self._state.update(restored)
+        for result in self._state["results"].values():
+            result.setdefault("source", "recorder")
+            result.setdefault("evidence_schema_version", None)
+        if (
+            self._state["observer_first_seen"] is None
+            and self._state["capture_segments"]
+        ):
+            self._state["observer_first_seen"] = min(
+                row[0] for row in self._state["capture_segments"]
+            )
+        self._archives = await self._evidence_store.async_load() or {}
         self._publish()
         self._unsubscribers.extend(
             [
@@ -170,11 +197,14 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         # A service evaluation can also be in flight.
         async with self._lock:
             await self._store.async_save(self._storage_data())
+            await self._evidence_store.async_save(dict(self._archives))
         await super().async_shutdown()
 
     @callback
     def _heartbeat(self, now: datetime) -> None:
         stamp = now.timestamp()
+        if self._state["observer_first_seen"] is None:
+            self._state["observer_first_seen"] = stamp
         if (
             self._capture_start is None
             or stamp - self._state["capture_segments"][-1][1] > 120
@@ -267,6 +297,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             "contexts": dict(self._state["contexts"]),
             "writes": list(self._state["writes"]),
             "capture_segments": [list(row) for row in self._state["capture_segments"]],
+            "observer_first_seen": self._state["observer_first_seen"],
         }
 
     @callback
@@ -353,19 +384,224 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                 or results.get(day.isoformat(), {}).get("status") != "ok"
             ):
                 await self._scheduled_evaluate(day)
+                result = self._state["results"].get(day.isoformat(), {})
+                if result.get("status") != "ok" and day.isoformat() in self._archives:
+                    try:
+                        result = await self.async_evaluate(day, rescore_only=True)
+                    except (ValueError, OSError, RuntimeError):
+                        _LOGGER.exception(
+                            "Unable to rescore archived evidence for %s", day
+                        )
+                _LOGGER.info(
+                    "Performance catch-up %s: %s %s",
+                    day,
+                    result.get("status", "not_evaluated"),
+                    result.get("exclusions", []),
+                )
+        await self._rescore_outdated()
+
+    async def _rescore_outdated(self) -> None:
+        for key in sorted(self._archives):
+            if self._stopping:
+                return
+            result = self._state["results"].get(key)
+            if result and result.get("formula_version") != FORMULA_VERSION:
+                try:
+                    await self.async_evaluate(
+                        date.fromisoformat(key), rescore_only=True
+                    )
+                except ValueError as err:
+                    if str(err) == "archive_schema_outdated":
+                        result.setdefault("flags", [])
+                        if "archive_schema_outdated" not in result["flags"]:
+                            result["flags"].append("archive_schema_outdated")
+                        self._schedule_save()
+                    else:
+                        _LOGGER.warning("Unable to rescore %s: %s", key, err)
+                await asyncio.sleep(0)
+
+    async def async_rescore_all(self) -> dict:
+        if self._stopping:
+            raise ValueError("Performance evaluation is shutting down")
+        days = [date.fromisoformat(key) for key in sorted(self._archives)]
+
+        async def run() -> None:
+            for day in days:
+                if self._stopping:
+                    break
+                try:
+                    await self.async_evaluate(day, rescore_only=True)
+                except ValueError as err:
+                    _LOGGER.warning("Unable to rescore %s: %s", day, err)
+                await asyncio.sleep(0)
+
+        self._spawn(run())
+        return {"days_queued": len(days)}
 
     def _publish(self) -> None:
         yesterday = dt_util.now().date() - timedelta(days=1)
         results = self._state["results"]
+        groups = {
+            key: {"count": 0, "dates": []}
+            for key in (
+                "scored_from_recorder",
+                "scored_from_archive",
+                "insufficient_data",
+                "unrecoverable",
+            )
+        }
+        exclusions = {}
+        for offset in range(30):
+            key = (yesterday - timedelta(days=offset)).isoformat()
+            result = results.get(key)
+            if (
+                result
+                and result.get("status") == "ok"
+                and result.get("score") is not None
+            ):
+                group = "scored_from_" + result.get("source", "recorder")
+            elif (
+                result
+                and result.get("status") == "unrecoverable"
+                and key not in self._archives
+            ):
+                group = "unrecoverable"
+            else:
+                group = "insufficient_data"
+            groups[group]["dates"].append(key)
+            groups[group]["count"] += 1
+            if group in ("insufficient_data", "unrecoverable"):
+                exclusions[key] = (
+                    result.get("exclusions")
+                    or exclusion_reasons(result.get("missing_required", []))
+                    or ["not_evaluated"]
+                    if result
+                    else ["not_evaluated"]
+                )
         self.async_set_updated_data(
             {
                 "yesterday": results.get(yesterday.isoformat()),
                 "rolling_7_days": aggregate_days(results, yesterday, 7),
                 "rolling_30_days": aggregate_days(results, yesterday, 30),
+                "day_status_summary": groups,
+                "exclusions": exclusions,
             }
         )
 
-    async def async_evaluate(self, day: date) -> dict:
+    def _evaluation_settings(self) -> EvaluationSettings:
+        options = self.entry.options
+        override = finite(options.get(PREFIX + "heater_kw"))
+        attributes = getattr(self.diagnostics, "extra_state_attributes", {}) or {}
+        average = finite(attributes.get("average_heating_power_w"))
+        maximum = finite(attributes.get("max_heating_power_w"))
+        if override is not None:
+            return replace(
+                self.settings,
+                heater_avg_kw=override,
+                heater_max_kw=override,
+                heater_power_source="performance_heater_kw",
+            )
+        if attributes.get("power_model_status") == "learned" and average and maximum:
+            return replace(
+                self.settings,
+                heater_avg_kw=average / 1000,
+                heater_max_kw=maximum / 1000,
+                heater_power_source="learned",
+            )
+        configured_w = finite(options.get("water_heater_power_w"))
+        configured = (
+            configured_w / 1000 if configured_w is not None else self.settings.heater_kw
+        )
+        return replace(
+            self.settings,
+            heater_avg_kw=configured,
+            heater_max_kw=configured,
+            heater_power_source="water_heater_power_w",
+        )
+
+    def _archive_evidence(
+        self, evidence: DayEvidence, result: dict, settings: EvaluationSettings
+    ) -> dict:
+        start, end = day_bounds(date.fromisoformat(evidence.day), evidence.timezone)
+        completing = [p for p in evidence.heater_plans if start < p["end"] <= end]
+        heater_start = min((p["start"] for p in completing), default=start)
+        series = {}
+        totals = dict(evidence.totals)
+        for phase in ("phase_1", "phase_2", "phase_3"):
+            totals[phase + "_max_a"] = result["safety"]["phases"][phase]["max_a"]
+            series[phase] = tuple(
+                replace(
+                    row,
+                    start=max(start, row.start),
+                    end=min(end, row.end),
+                    attributes={},
+                    context=None,
+                )
+                for row in evidence.series.get(phase, ())
+                if isinstance(row.value, (int, float))
+                and row.value > settings.archive_phase_floor_a
+                and row.end > start
+                and row.start < end
+            )
+        for role in ("heater_switch", "heater_power", "heater_auto"):
+            series[role] = tuple(
+                replace(
+                    row,
+                    start=max(heater_start, row.start),
+                    end=min(end, row.end),
+                    value=(
+                        settings.heating_threshold_w + 1.0
+                        if role == "heater_power"
+                        and isinstance(row.value, (int, float))
+                        and row.value > settings.heating_threshold_w
+                        else (
+                            settings.heating_threshold_w
+                            if role == "heater_power"
+                            and isinstance(row.value, (int, float))
+                            else row.value
+                        )
+                    ),
+                    attributes=(
+                        {"cause": row.attributes["cause"]}
+                        if role == "heater_switch"
+                        and row.attributes.get("cause") not in (None, "unknown")
+                        else {}
+                    ),
+                    context=None,
+                )
+                for row in evidence.series.get(role, ())
+                if row.end > heater_start and row.start < end
+            )
+        for role, rows in series.items():
+            merged = []
+            for row in rows:
+                if (
+                    merged
+                    and merged[-1].end == row.start
+                    and merged[-1].value == row.value
+                    and merged[-1].attributes == row.attributes
+                ):
+                    merged[-1] = replace(merged[-1], end=row.end)
+                else:
+                    merged.append(row)
+            series[role] = tuple(merged)
+        compact = replace(
+            evidence,
+            series=series,
+            totals=totals,
+            writes=tuple(
+                row for row in evidence.writes if start <= row["time"] <= end + 900
+            ),
+            phase_floor_a=settings.archive_phase_floor_a,
+            archived_safety=result["safety"],
+            heater_threshold_w=settings.heating_threshold_w,
+            archived_heater_runs={
+                key: result["water_heater"][key] for key in HEATER_RUN_FIELDS
+            },
+        )
+        return compact.to_dict()
+
+    async def async_evaluate(self, day: date, *, rescore_only: bool = False) -> dict:
         if day >= dt_util.now().date():
             raise ValueError("Evaluate a completed local calendar day")
         if day < dt_util.now().date() - timedelta(days=RESULT_DAYS):
@@ -384,31 +620,116 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             if guard:
                 entities["phase_guard"] = guard
             try:
-                try:
-                    recorder = get_instance(self.hass)
-                except KeyError as err:
-                    raise ValueError(
-                        "Recorder must be enabled for performance evaluation"
-                    ) from err
-                snapshot = await recorder.async_add_executor_job(
-                    load_recorder, self.hass, day, self.hass.config.time_zone, entities
-                )
-                journal = self._storage_data()
-                journal.pop("results")
-                evidence = await self.hass.async_add_executor_job(
-                    build_evidence,
-                    day,
-                    self.hass.config.time_zone,
-                    entities,
-                    snapshot,
-                    journal,
-                )
+                if rescore_only:
+                    archive = self._archives.get(day.isoformat())
+                    if archive is None:
+                        raise ValueError("No evidence archive for date")
+                    try:
+                        evidence = DayEvidence.from_dict(archive)
+                    except ValueError as err:
+                        if str(err) == "archive_schema_outdated":
+                            old = self._state["results"].get(day.isoformat())
+                            if (
+                                old is not None
+                                and "archive_schema_outdated"
+                                not in old.setdefault("flags", [])
+                            ):
+                                old["flags"].append("archive_schema_outdated")
+                                self._schedule_save()
+                                self._publish()
+                        raise
+                    previous = self._state["results"].get(day.isoformat(), {})
+                    if previous.get("safety") is not None:
+                        evidence = replace(evidence, archived_safety=previous["safety"])
+                    previous_heater = previous.get("water_heater", {})
+                    if all(key in previous_heater for key in HEATER_RUN_FIELDS):
+                        evidence = replace(
+                            evidence,
+                            archived_heater_runs={
+                                key: previous_heater[key] for key in HEATER_RUN_FIELDS
+                            },
+                        )
+                else:
+                    try:
+                        recorder = get_instance(self.hass)
+                    except KeyError as err:
+                        raise ValueError(
+                            "Recorder must be enabled for performance evaluation"
+                        ) from err
+                    snapshot = await recorder.async_add_executor_job(
+                        load_recorder,
+                        self.hass,
+                        day,
+                        self.hass.config.time_zone,
+                        entities,
+                    )
+                    journal = self._storage_data()
+                    journal.pop("results")
+                    evidence = await self.hass.async_add_executor_job(
+                        build_evidence,
+                        day,
+                        self.hass.config.time_zone,
+                        entities,
+                        snapshot,
+                        journal,
+                    )
+                settings = self._evaluation_settings()
                 result = await self.hass.async_add_executor_job(
-                    evaluate_day, evidence, self.settings
+                    evaluate_day, evidence, settings
                 )
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as err:
-                self.async_set_update_error(UpdateFailed(str(err)))
+                if not rescore_only:
+                    self.async_set_update_error(UpdateFailed(str(err)))
                 raise
+            result["source"] = "archive" if rescore_only else "recorder"
+            if rescore_only:
+                result["archive_size_bytes"] = len(
+                    json.dumps(
+                        archive, separators=(",", ":"), ensure_ascii=False
+                    ).encode()
+                )
+            if not rescore_only:
+                has_recorder_data = any(snapshot.get("readings", {}).values()) or any(
+                    rows
+                    for period in snapshot.get("statistics", {}).values()
+                    for rows in period.values()
+                )
+                if has_recorder_data:
+                    archive = await self.hass.async_add_executor_job(
+                        self._archive_evidence, evidence, result, settings
+                    )
+                    self._archives[day.isoformat()] = archive
+                    result["archive_size_bytes"] = len(
+                        json.dumps(
+                            archive, separators=(",", ":"), ensure_ascii=False
+                        ).encode()
+                    )
+                    self._evidence_store.async_delay_save(
+                        lambda: dict(self._archives), 600
+                    )
+                elif result["status"] != "ok" and day.isoformat() not in self._archives:
+                    result["status"] = "unrecoverable"
+                    keep_days = getattr(recorder, "keep_days", None)
+                    reason = (
+                        "outside_recorder_retention"
+                        if isinstance(keep_days, int)
+                        and day < dt_util.now().date() - timedelta(days=keep_days)
+                        else "not_recorded"
+                    )
+                    result["exclusions"].append(reason)
+                previous = self._state["results"].get(day.isoformat())
+                if (
+                    not has_recorder_data
+                    and previous
+                    and (
+                        day.isoformat() in self._archives
+                        or (
+                            previous.get("status") == "ok"
+                            and previous.get("score") is not None
+                        )
+                    )
+                ):
+                    return previous
             result["evaluated_at"] = dt_util.utcnow().isoformat()
             result["source_entities"] = dict(self.entities)
             result["currency"] = self.price._currency or self.entry.options.get(
@@ -423,6 +744,9 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                 key: value
                 for key, value in self._state["results"].items()
                 if key >= cutoff
+            }
+            self._archives = {
+                key: value for key, value in self._archives.items() if key >= cutoff
             }
             await self._store.async_save(self._storage_data())
             self._publish()

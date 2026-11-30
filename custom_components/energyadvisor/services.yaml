@@ -10,6 +10,16 @@ evaluate:
             description: Required when multiple Energy Advisor entries are loaded.
             selector:
                 text:
+        rescore_only:
+            description: Re-score saved evidence without querying Recorder.
+            default: false
+            selector:
+                boolean:
+        all_archived:
+            description: Queue all archived dates; requires rescore_only.
+            default: false
+            selector:
+                boolean:
 export_grid_resale:
     description: Export the complete grid resale database to a private CSV snapshot. Returns a path and an authenticated download URL.
     fields:

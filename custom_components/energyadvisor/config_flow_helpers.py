@@ -60,6 +60,7 @@ from .const import (
     CONF_WATER_HEATER_MAX_HOURS,
     CONF_WATER_HEATER_POWER_ENTITY,
     CONF_WATER_HEATER_POWER_W,
+    CONF_POWER_MODEL_ON_THRESHOLD_W,
     CONF_WEATHER_ENTITY,
     CONF_WIND_SPEED_ENTITY,
     DEV_DEFAULTS,
@@ -133,6 +134,7 @@ HOT_WATER_ENTITY_KEYS: tuple[str, ...] = (
 HOT_WATER_NUMERIC_KEYS: tuple[str, ...] = (
     CONF_WATER_HEATER_POWER_W,
     CONF_WATER_HEATER_MAX_HOURS,
+    CONF_POWER_MODEL_ON_THRESHOLD_W,
 )
 FLEXIBLE_LOADS_ENTITY_KEYS: tuple[str, ...] = (
     CONF_POOL_PUMP_POWER_ENTITY,
@@ -437,6 +439,15 @@ def _build_hot_water_schema(values: dict[str, Any]) -> dict[Any, Any]:
             default=_schema_default(values.get(CONF_WATER_HEATER_POWER_W)),
             description={"suffix": "W"},
         ): vol.All(vol.Coerce(float), vol.Range(min=1)),
+        vol.Optional(
+            CONF_POWER_MODEL_ON_THRESHOLD_W,
+            default=(
+                values[CONF_POWER_MODEL_ON_THRESHOLD_W]
+                if values.get(CONF_POWER_MODEL_ON_THRESHOLD_W) is not None
+                else 300.0
+            ),
+            description={"suffix": "W"},
+        ): vol.All(vol.Coerce(float), vol.Range(min=0)),
         vol.Optional(
             CONF_WATER_HEATER_MAX_HOURS,
             default=_schema_default(values.get(CONF_WATER_HEATER_MAX_HOURS)),

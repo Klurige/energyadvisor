@@ -23,6 +23,7 @@ from custom_components.energyadvisor.performance import (
     day_bounds,
     evaluate_day,
     export_loss,
+    heater_cost,
     heater_runs,
     hindsight_benchmark,
     price_capture,
@@ -571,6 +572,244 @@ async def test_evaluation_is_idempotent_and_persists_results(hass):
     await coordinator.async_shutdown()
 
 
+def test_inventory_adjusted_battery_score_and_baseline():
+    actual = {
+        "status": "ok",
+        "value": -15.8124,
+        "charge_cost": 19.4764,
+        "grid_charge_kwh": 8.27,
+        "inventory_change_kwh": 6.75,
+        "gross_discharge_value": 3.664,
+        "round_trip_efficiency_pct": None,
+    }
+    with (
+        patch(
+            "custom_components.energyadvisor.performance.battery_value",
+            return_value=actual,
+        ),
+        patch(
+            "custom_components.energyadvisor.performance.hindsight_benchmark",
+            return_value={"status": "ok", "value": -13.2222},
+        ),
+    ):
+        report = evaluate_day(evidence(), EvaluationSettings())
+    battery = report["battery"]
+    assert battery["p_charge"] == pytest.approx(2.3551, abs=0.0001)
+    assert battery["inventory_value_sek"] == pytest.approx(15.081, abs=0.01)
+    assert report["benchmark"]["value_including_inventory"] == pytest.approx(
+        1.859, abs=0.01
+    )
+    assert battery["gap"] == pytest.approx(2.590, abs=0.01)
+    assert battery["score_scale"] == pytest.approx(14.25)
+    assert report["component_scores"]["battery"] == pytest.approx(81.82, abs=0.1)
+    baseline = report["baseline"]
+    assert (
+        baseline["savings_without_battery_contribution"]
+        == baseline["savings"] - baseline["battery_contribution"]
+    )
+
+
+def test_battery_score_uses_benchmark_when_above_floor():
+    actual = {
+        "status": "ok",
+        "value": 27,
+        "charge_cost": 0,
+        "grid_charge_kwh": 0,
+        "inventory_change_kwh": 0,
+        "gross_discharge_value": 27,
+        "round_trip_efficiency_pct": None,
+    }
+    with (
+        patch(
+            "custom_components.energyadvisor.performance.battery_value",
+            return_value=actual,
+        ),
+        patch(
+            "custom_components.energyadvisor.performance.hindsight_benchmark",
+            return_value={"status": "ok", "value": 30},
+        ),
+    ):
+        report = evaluate_day(evidence(), EvaluationSettings())
+    assert report["battery"]["score_scale"] == 30
+    assert report["component_scores"]["battery"] == pytest.approx(90)
+
+
+def test_negative_inventory_uses_average_price_and_charge_losses():
+    slots = tuple(
+        replace(s, cost=2.623, soc_start=50, soc_end=30) for s in evidence().slots
+    )
+    report = evaluate_day(evidence(slots=slots), EvaluationSettings())
+    assert report["battery"]["inventory_value_sek"] == pytest.approx(-8.295, abs=0.01)
+
+
+def test_price_opportunities_and_fallback():
+    slots = (slot(0, cost=1, imported=2), slot(1, cost=5, imported=0))
+    result = price_capture(
+        slots, {"value_including_inventory": 6}, {"energy_kwh": 2, "optimal_cost": 4}
+    )
+    assert result["savings"] == 4
+    assert result["battery_opportunity"] == 6
+    assert result["heater_opportunity"] == 2
+    assert result["achievable"] == 8
+    assert result["score"] == 75
+    report = evaluate_day(evidence(slots=(slot(load=None),)), EvaluationSettings())
+    assert "price_score_fallback" in report["flags"]
+
+
+def test_heater_can_use_additional_max_power_capacity():
+    settings = EvaluationSettings(heater_avg_kw=1, heater_max_kw=2)
+    result = heater_cost((slot(heater=0.4),), settings)
+    assert result["status"] == "ok"
+    assert result["above_average_power"]
+    assert result["optimal_cost"] == pytest.approx(0.4)
+    assert (
+        heater_cost((slot(heater=0.6),), settings)["status"]
+        == "energy_exceeds_rated_capacity"
+    )
+
+
+def test_overload_cap_uses_configured_seconds():
+    data = evidence()
+    series = dict(data.series)
+    series["phase_1"] = (Interval(START, START + 59, 21), Interval(START + 59, END, 10))
+    settings = EvaluationSettings(
+        price_weight=0, battery_weight=0, heater_weight=0, control_weight=100
+    )
+    assert evaluate_day(replace(data, series=series), settings)["score"] == 50
+    assert (
+        evaluate_day(
+            replace(data, series=series), replace(settings, overload_cap_seconds=60)
+        )["score"]
+        == 100
+    )
+    series["phase_1"] = (
+        Interval(START, START + 40, 21),
+        Interval(START + 40, END, 10),
+    )
+    series["phase_2"] = (
+        Interval(START, START + 40, 10),
+        Interval(START + 40, START + 80, 21),
+        Interval(START + 80, END, 10),
+    )
+    assert (
+        evaluate_day(
+            replace(data, series=series), replace(settings, overload_cap_seconds=60)
+        )["score"]
+        == 100
+    )
+
+
+def test_churn_penalizes_repeated_and_reverted_requests():
+    writes = [
+        {
+            "kind": "request",
+            "entity": f"number.repeat{i}",
+            "time": START + i,
+            "old": 0,
+            "value": 0,
+        }
+        for i in range(150)
+    ]
+    for i in range(2):
+        writes += [
+            {
+                "kind": "request",
+                "entity": f"number.revert{i}",
+                "time": START + 200,
+                "old": 0,
+                "value": 1,
+            },
+            {
+                "kind": "request",
+                "entity": f"number.revert{i}",
+                "time": START + 201,
+                "old": 1,
+                "value": 0,
+            },
+        ]
+    writes += [
+        {
+            "kind": "request",
+            "entity": f"number.other{i}",
+            "time": START + 300,
+            "old": 0,
+            "value": 1,
+        }
+        for i in range(6)
+    ]
+    result = churn_metrics(tuple(writes), START, END)
+    assert result["writes"] == 160
+    assert result["reverted_within_15_minutes"] == 2
+    assert result["score"] == pytest.approx(51.9, abs=0.1)
+
+
+def test_heater_runs_filter_wholly_outside_day():
+    plan = {
+        "id": "p",
+        "start": START,
+        "end": END + 7200,
+        "required_hours": 1,
+        "slots": [
+            {"start": END - 900, "end": END + 900},
+            {"start": END + 1800, "end": END + 2700},
+        ],
+    }
+    runs = heater_runs(evidence(heater_plans=(plan,)), EvaluationSettings())["runs"]
+    assert len(runs) == 1
+    assert runs[0]["start"] == END - 900
+    assert runs[0]["end"] == END + 900
+
+
+def test_cross_midnight_heater_run_counts_only_observed_day():
+    plan = {
+        "id": "p",
+        "start": START,
+        "end": END + 3600,
+        "required_hours": 1,
+        "slots": [{"start": END - 900, "end": END + 900}],
+    }
+    data = evidence(
+        heater_plans=(plan,),
+        series={
+            "heater_switch": (Interval(END - 900, END + 900, "on"),),
+            "heater_power": (Interval(END - 900, END + 900, 1200),),
+        },
+    )
+    run = heater_runs(data, EvaluationSettings())["runs"][0]
+    assert run["end"] == END + 900
+    assert run["heating_minutes"] == 15
+
+
+def test_observer_before_day_excludes_churn_and_missing_plan_is_explicit():
+    data = evidence(
+        coverage={"write_capture": {"coverage": 0, "required": True}},
+        observer_first_seen=END,
+    )
+    settings = EvaluationSettings(
+        price_weight=0, battery_weight=0, heater_weight=0, control_weight=100
+    )
+    report = evaluate_day(data, settings)
+    assert report["status"] == "ok"
+    assert report["component_scores"]["control"] == 100
+    data = replace(data, coverage={"battery_plan": {"coverage": 0, "required": True}})
+    report = evaluate_day(data, settings)
+    assert "missing_battery_plan" in report["exclusions"]
+
+
+def test_archive_roundtrip_and_formula_version_aggregate():
+    data = evidence(
+        series={
+            "heater_power": (Interval(START, END, 1200, {"cause": "manual"}, "ctx"),)
+        }
+    )
+    assert DayEvidence.from_dict(data.to_dict()) == data
+    report = evaluate_day(evidence(), EvaluationSettings())
+    older = dict(report, date=(DAY - timedelta(days=1)).isoformat(), formula_version=1)
+    aggregate = aggregate_days({report["date"]: report, older["date"]: older}, DAY, 7)
+    assert aggregate["formula_versions"] == {"2": 1, "1": 1}
+    assert "mixed_formula_versions" in aggregate["flags"]
+
+
 def test_empty_long_term_buckets_do_not_bridge_history_gaps():
     assert (
         statistic_intervals(
@@ -607,6 +846,29 @@ async def test_evaluate_service_uses_actual_domain_and_selected_entry():
     )
     coordinator.async_evaluate.assert_awaited_once_with(DAY)
     assert response == {"date": DAY.isoformat()}
+
+
+@pytest.mark.asyncio
+async def test_all_archived_requires_rescore_only():
+    from homeassistant.exceptions import ServiceValidationError
+
+    coordinator = SimpleNamespace(
+        async_rescore_all=AsyncMock(return_value={"days_queued": 3})
+    )
+    hass = MagicMock()
+    hass.services.has_service.return_value = False
+    hass.data = {
+        "energyadvisor": {"test": SimpleNamespace(performance_coordinator=coordinator)}
+    }
+    async_setup_performance_service(hass)
+    handler = hass.services.async_register.call_args.args[2]
+    with pytest.raises(ServiceValidationError, match="requires rescore_only"):
+        await handler(SimpleNamespace(data={"all_archived": True}))
+    response = await handler(
+        SimpleNamespace(data={"all_archived": True, "rescore_only": True})
+    )
+    assert response == {"days_queued": 3}
+    coordinator.async_rescore_all.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -716,6 +978,44 @@ async def test_platform_always_starts_performance_and_registers_sensors(legacy_e
 def test_performance_settings_have_no_enable_switch():
     schema = settings_schema({"performance_enabled": False})
     assert "performance_enabled" not in {str(key) for key in schema.schema}
+
+
+def test_heater_power_precedence_and_unconfigured_fallback():
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    entry = SimpleNamespace(options={"water_heater_power_w": 3000}, entry_id="test")
+    diagnostics = SimpleNamespace(
+        extra_state_attributes={
+            "average_heating_power_w": 1650,
+            "max_heating_power_w": 2100,
+            "power_model_status": "learned",
+        }
+    )
+    coordinator = PerformanceCoordinator(
+        MagicMock(), entry, MagicMock(), MagicMock(), MagicMock(), diagnostics
+    )
+    settings = coordinator._evaluation_settings()
+    assert (
+        settings.heater_avg_kw,
+        settings.heater_max_kw,
+        settings.heater_power_source,
+    ) == (1.65, 2.1, "learned")
+    entry.options["performance_heater_kw"] = 2.5
+    settings = coordinator._evaluation_settings()
+    assert (
+        settings.heater_avg_kw,
+        settings.heater_max_kw,
+        settings.heater_power_source,
+    ) == (2.5, 2.5, "performance_heater_kw")
+    entry.options.pop("performance_heater_kw")
+    diagnostics.extra_state_attributes["power_model_status"] = (
+        "fallback_insufficient_heating_time"
+    )
+    assert coordinator._evaluation_settings().heater_avg_kw == 3
+    entry.options["water_heater_power_w"] = None
+    assert coordinator._evaluation_settings().heater_avg_kw == 3
 
 
 @pytest.mark.parametrize("score", [73.0, None])
@@ -922,3 +1222,325 @@ async def test_observer_setup_and_unload_leave_existing_sensor_values_untouched(
     assert coordinator._capture_plans not in price._update_listeners
     assert coordinator._capture_plans not in battery._update_listeners
     assert coordinator._capture_plans not in heater._update_listeners
+
+
+@pytest.mark.asyncio
+async def test_archive_rescores_without_recorder_and_reports_missing_archive(hass):
+    from homeassistant.exceptions import ServiceValidationError
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    _, recorder, journal = complete_recorder_day()
+    for row in recorder["readings"]["charge"][1:]:
+        row["state"] = "1"
+    await hass.config.async_set_time_zone("Europe/Stockholm")
+    entry = SimpleNamespace(options={}, entry_id="test")
+    coordinator = PerformanceCoordinator(
+        hass,
+        entry,
+        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.plan"),
+        SimpleNamespace(entity_id="binary_sensor.heater"),
+        SimpleNamespace(entity_id="sensor.diagnostics"),
+    )
+    coordinator._state.update(journal)
+    coordinator._store = SimpleNamespace(
+        async_save=AsyncMock(), async_delay_save=MagicMock()
+    )
+    coordinator._evidence_store = SimpleNamespace(
+        async_save=AsyncMock(), async_delay_save=MagicMock()
+    )
+    now = datetime(2026, 11, 28, 12, tzinfo=ZoneInfo("Europe/Stockholm"))
+    recorder_instance = SimpleNamespace(
+        async_add_executor_job=AsyncMock(return_value=recorder)
+    )
+    with (
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.dt_util.now",
+            return_value=now,
+        ),
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.get_instance",
+            return_value=recorder_instance,
+        ),
+    ):
+        original = await coordinator.async_evaluate(DAY)
+        assert DAY.isoformat() in coordinator._archives
+        assert original["source"] == "recorder"
+    coordinator.settings = replace(
+        coordinator.settings, battery_score_floor_sek_per_kwh=3
+    )
+    fake_hass = MagicMock()
+    fake_hass.services.has_service.return_value = False
+    fake_hass.data = {
+        "energyadvisor": {"test": SimpleNamespace(performance_coordinator=coordinator)}
+    }
+    async_setup_performance_service(fake_hass)
+    handler = fake_hass.services.async_register.call_args.args[2]
+    with (
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.dt_util.now",
+            return_value=now,
+        ),
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.get_instance",
+            side_effect=AssertionError("Recorder accessed"),
+        ),
+    ):
+        rescored = await handler(
+            SimpleNamespace(data={"date": DAY, "rescore_only": True})
+        )
+        assert rescored["source"] == "archive"
+        assert (
+            rescored["component_scores"]["battery"]
+            > original["component_scores"]["battery"]
+        )
+        rescored["water_heater"]["runtime_fulfilment"] = 0.42
+        coordinator.settings = replace(
+            coordinator.settings,
+            heating_threshold_w=coordinator.settings.heating_threshold_w + 1,
+        )
+        rescored = await handler(
+            SimpleNamespace(data={"date": DAY, "rescore_only": True})
+        )
+        assert "heater_threshold_archive_mismatch" in rescored["flags"]
+        assert rescored["water_heater"]["runtime_fulfilment"] == 0.42
+        with pytest.raises(ServiceValidationError, match="No evidence archive"):
+            await handler(
+                SimpleNamespace(
+                    data={"date": DAY - timedelta(days=1), "rescore_only": True}
+                )
+            )
+        assert coordinator.last_update_success
+        coordinator._archives[DAY.isoformat()]["evidence_schema_version"] = 0
+        with pytest.raises(ServiceValidationError, match="archive_schema_outdated"):
+            await handler(SimpleNamespace(data={"date": DAY, "rescore_only": True}))
+        assert coordinator._state["results"][DAY.isoformat()] is rescored
+        assert "archive_schema_outdated" in rescored["flags"]
+        assert coordinator.last_update_success
+    await coordinator.async_shutdown()
+
+
+def test_realistic_archive_size_and_threshold_rescore():
+    import json
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    entities, recorder, journal = complete_recorder_day()
+    data = build_evidence(DAY, "Europe/Stockholm", entities, recorder, journal)
+    series = dict(data.series)
+    for phase in ("phase_1", "phase_2", "phase_3"):
+        series[phase] = tuple(
+            Interval(START + i * 300, START + (i + 1) * 300, 13 + i % 10 / 10)
+            for i in range(288)
+        )
+    series["heater_power"] = tuple(
+        Interval(START + i * 300, START + (i + 1) * 300, 1250 if i % 12 < 4 else 0)
+        for i in range(288)
+    )
+    data = replace(data, series=series)
+    settings = EvaluationSettings()
+    original = evaluate_day(data, settings)
+    archive = PerformanceCoordinator._archive_evidence(None, data, original, settings)
+    encoded = json.dumps(archive, separators=(",", ":"), ensure_ascii=False).encode()
+    assert len(encoded) < 50_000
+    restored = DayEvidence.from_dict(archive)
+    assert restored.to_dict() == archive
+    changed = evaluate_day(
+        restored, replace(settings, main_fuse_a=11, phase_margin_a=1)
+    )
+    assert "phase_threshold_below_archive_floor" in changed["flags"]
+    assert changed["safety"] == original["safety"]
+
+
+def test_classified_heater_archive_rescores_and_flags_threshold_changes():
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    series = dict(evidence().series)
+    series["heater_switch"] = (Interval(START, START + 3600, "on"),)
+    series["heater_auto"] = (Interval(START, START + 3600, "on"),)
+    series["heater_power"] = tuple(
+        Interval(
+            START + i * 60,
+            START + (i + 1) * 60,
+            1250 + i if i < 30 else 50 + i,
+        )
+        for i in range(60)
+    )
+    plan = {
+        "id": "p",
+        "start": START,
+        "end": START + 3600,
+        "required_hours": 1,
+        "slots": [{"start": START, "end": START + 3600}],
+    }
+    data = evidence(series=series, heater_plans=(plan,))
+    settings = EvaluationSettings()
+    original = evaluate_day(data, settings)
+    archive = PerformanceCoordinator._archive_evidence(None, data, original, settings)
+    restored = DayEvidence.from_dict(archive)
+    assert len(restored.series["heater_power"]) == 2
+    same = evaluate_day(restored, settings)
+    assert same["water_heater"]["runs"] == original["water_heater"]["runs"]
+    assert (
+        same["water_heater"]["runtime_fulfilment"]
+        == original["water_heater"]["runtime_fulfilment"]
+    )
+    changed = evaluate_day(restored, replace(settings, heating_threshold_w=1400))
+    assert "heater_threshold_archive_mismatch" in changed["flags"]
+    assert changed["water_heater"]["runs"] == original["water_heater"]["runs"]
+    assert (
+        changed["water_heater"]["runtime_fulfilment"]
+        == original["water_heater"]["runtime_fulfilment"]
+    )
+
+
+def test_heater_runs_do_not_scan_each_series_for_each_boundary():
+    power = tuple(
+        Interval(START + i, START + i + 1, 1200 + i % 2) for i in range(10_000)
+    )
+    plan = {
+        "id": "p",
+        "start": START,
+        "end": START + 10_000,
+        "required_hours": 1,
+        "slots": [{"start": START, "end": START + 10_000}],
+    }
+    data = evidence(
+        heater_plans=(plan,),
+        series={
+            "heater_switch": (Interval(START, START + 10_000, "on"),),
+            "heater_power": power,
+        },
+    )
+    with patch(
+        "custom_components.energyadvisor.performance.value_at",
+        side_effect=AssertionError("linear search should not be used"),
+    ):
+        result = heater_runs(data, EvaluationSettings())
+    assert result["runs"][0]["heating_minutes"] == pytest.approx(10_000 / 60)
+
+
+def test_version_one_evidence_remains_readable():
+    data = replace(evidence(), evidence_schema_version=1)
+    archive = data.to_dict()
+    assert DayEvidence.from_dict(archive) == data
+    assert (
+        evaluate_day(DayEvidence.from_dict(archive), EvaluationSettings())[
+            "evidence_schema_version"
+        ]
+        == 1
+    )
+
+
+def test_compressed_evidence_roundtrips_exactly():
+    rows = tuple(
+        Interval(START + i * 0.125, START + (i + 1) * 0.125, 1200.0 + i / 7)
+        for i in range(500)
+    )
+    data = evidence(series={"heater_power": rows})
+    archive = data.to_dict()
+    assert archive["series"]["heater_power"]["encoding"] == "zlib-json"
+    assert DayEvidence.from_dict(archive) == data
+    archive["series"]["heater_power"]["data"] = "not-valid-base64!"
+    with pytest.raises(ValueError, match="Invalid compressed evidence"):
+        DayEvidence.from_dict(archive)
+
+
+@pytest.mark.asyncio
+async def test_empty_recorder_classifies_unrecoverable_with_retention_reason(hass):
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    entry = SimpleNamespace(options={}, entry_id="test")
+    coordinator = PerformanceCoordinator(
+        hass,
+        entry,
+        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.plan"),
+        SimpleNamespace(entity_id="binary_sensor.heater"),
+        SimpleNamespace(entity_id="sensor.diagnostics"),
+    )
+    coordinator._store = SimpleNamespace(
+        async_save=AsyncMock(), async_delay_save=MagicMock()
+    )
+    coordinator._evidence_store = SimpleNamespace(
+        async_save=AsyncMock(), async_delay_save=MagicMock()
+    )
+    recorder = SimpleNamespace(
+        keep_days=10, async_add_executor_job=AsyncMock(return_value={})
+    )
+    now = datetime(2026, 12, 20, 12, tzinfo=ZoneInfo("Europe/Stockholm"))
+    with (
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.dt_util.now",
+            return_value=now,
+        ),
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.get_instance",
+            return_value=recorder,
+        ),
+    ):
+        result = await coordinator.async_evaluate(DAY)
+        assert result["status"] == "unrecoverable"
+        assert "outside_recorder_retention" in result["exclusions"]
+        assert DAY.isoformat() not in coordinator._archives
+    await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_rescores_old_formula_from_archive(hass):
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    await hass.config.async_set_time_zone("Europe/Stockholm")
+    coordinator = PerformanceCoordinator(
+        hass,
+        SimpleNamespace(options={}, entry_id="test"),
+        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.plan"),
+        SimpleNamespace(entity_id="binary_sensor.heater"),
+        SimpleNamespace(entity_id="sensor.diagnostics"),
+    )
+    data = evidence()
+    report = evaluate_day(data, EvaluationSettings())
+    report["formula_version"] = 1
+    coordinator._state["results"][DAY.isoformat()] = report
+    coordinator._archives[DAY.isoformat()] = data.to_dict()
+    coordinator._store = SimpleNamespace(
+        async_save=AsyncMock(), async_delay_save=MagicMock()
+    )
+    coordinator._evidence_store = SimpleNamespace(
+        async_save=AsyncMock(), async_delay_save=MagicMock()
+    )
+    now = datetime(2026, 11, 28, 12, tzinfo=ZoneInfo("Europe/Stockholm"))
+    with (
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.dt_util.now",
+            return_value=now,
+        ),
+        patch(
+            "custom_components.energyadvisor.coordinators.performance_coordinator.get_instance",
+            side_effect=AssertionError("Recorder accessed"),
+        ),
+    ):
+        await coordinator._rescore_outdated()
+    updated = coordinator._state["results"][DAY.isoformat()]
+    assert updated["formula_version"] == 2
+    assert updated["source"] == "archive"
+    await coordinator.async_shutdown()
+
+
+def test_partial_capture_uses_observed_portion_only():
+    entities, recorder, journal = complete_recorder_day()
+    journal["observer_first_seen"] = START + 12 * 3600
+    journal["capture_segments"] = [[START + 12 * 3600, END]]
+    data = build_evidence(DAY, "Europe/Stockholm", entities, recorder, journal)
+    assert data.coverage["write_capture"]["coverage"] == 1
+    assert "partial_write_capture" in evaluate_day(data, EvaluationSettings())["flags"]

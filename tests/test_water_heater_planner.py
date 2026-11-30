@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from custom_components.energyadvisor.water_heater_planner import (
     DailyObservation,
     HeatingWindow,
@@ -16,7 +18,9 @@ from custom_components.energyadvisor.water_heater_planner import (
     classify_humidity,
     compute_max_hours_adequacy,
     derive_thresholds,
+    duration_weighted_percentile,
     estimate_runtime,
+    heating_power_model,
     planning_window_start,
 )
 
@@ -427,3 +431,34 @@ def test_window_learning_handles_daylight_saving_transition() -> None:
     assert result.valid
     assert result.runtime_hours == 2.0
     assert result.coverage_ratio == 1.0
+
+
+def test_power_model_excludes_transient_and_includes_low_stage():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    samples = [(start, 2612)]
+    for index in range(100):
+        power = 1250 if index < 53 else 2100 if index < 99 else 2150
+        samples.append((start + timedelta(seconds=30 + 300 * index), power))
+    end = start + timedelta(seconds=30 + 300 * 100)
+    samples.append((end, 0))
+    model = heating_power_model(samples, end, 3000, 300, 1400)
+    assert model.status == "learned"
+    assert model.average_w == pytest.approx(1650, abs=10)
+    assert model.max_w == 2100
+    assert model.low_stage_below_threshold
+
+
+def test_power_model_falls_back_when_heating_time_is_insufficient():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    samples = [(start + timedelta(minutes=5 * i), 1250) for i in range(25)]
+    model = heating_power_model(samples, samples[-1][0], 3000, 300, None)
+    assert model.status == "fallback_insufficient_heating_time"
+    assert model.average_w == model.max_w == 3000
+
+
+def test_weighted_power_percentile_uses_lower_convention():
+    assert (
+        duration_weighted_percentile([(1000, 600), (2000, 300), (3000, 100)], 0.95)
+        == 3000
+    )
+    assert duration_weighted_percentile([(1000, 960), (3000, 40)], 0.95) == 1000

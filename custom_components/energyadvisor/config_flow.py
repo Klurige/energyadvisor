@@ -894,6 +894,8 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
             ):
                 errors["base"] = "performance_settings_invalid"
             else:
+                if "performance_heater_kw" not in user_input:
+                    self.current_options.pop("performance_heater_kw", None)
                 self.current_options.update(serializable_options(user_input))
                 return await self.async_step_performance()
         return self.async_show_form(

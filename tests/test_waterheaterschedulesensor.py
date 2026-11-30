@@ -58,6 +58,27 @@ def test_schedule_attributes_only_include_on_slots():
     assert schedule_sensor.is_on
 
 
+def test_unconfigured_power_model_accepts_none_options():
+    sensor, entry = _schedule_sensor()
+    entry.options = {
+        CONF_WATER_HEATER_POWER_W: None,
+        "power_model_on_threshold_w": None,
+    }
+    sensor = WaterHeaterScheduleSensor(sensor.hass, entry, None, None)
+    assert sensor._effective_power_w == 0
+    assert sensor._power_model_on_threshold_w == 300
+
+
+def test_hot_water_form_preserves_power_model_threshold():
+    import voluptuous as vol
+    from custom_components.energyadvisor.config_flow_helpers import (
+        _build_hot_water_schema,
+    )
+
+    schema = vol.Schema(_build_hot_water_schema({"power_model_on_threshold_w": 450}))
+    assert schema({})["power_model_on_threshold_w"] == 450
+
+
 async def test_binary_sensor_platform_registers_schedule():
     schedule_sensor, _entry = _schedule_sensor()
     runtime_data = EnergyAdvisorRuntimeData(
@@ -376,14 +397,19 @@ async def test_power_samples_are_stored_outside_the_restore_state(
     samples = list(sensor._power_samples)
     assert samples[0] == (_local(2026, 3, 1, 12, 0), 2500.0)
     assert all(value == 0.0 for _ts, value in samples[1:])
-    assert sensor.diagnostic_attributes["effective_power_w"] == 2500.0
+    assert sensor.diagnostic_attributes["effective_power_w"] == 3000.0
+    assert (
+        sensor.diagnostic_attributes["power_model_status"]
+        == "fallback_insufficient_heating_time"
+    )
     assert "power_samples" not in sensor.extra_restore_state_data.as_dict()[RESTORE_KEY]
 
     await _remove(sensor)
     stored = hass_storage[STORE_KEY]["data"]
     assert stored["t"][0] == legacy_ts
     assert stored["v"] == [value for _ts, value in samples]
-    assert stored["peak_power_w"] == 2500.0
+    assert stored["power_model_version"] == 2
+    assert "peak_power_w" not in stored
 
     # After a restart the samples are loaded from the store.
     _restore(hass, {})
@@ -393,7 +419,7 @@ async def test_power_samples_are_stored_outside_the_restore_state(
     await _remove(restarted)
 
 
-async def test_learned_peak_is_used_for_future_plan_costs(hass, freezer) -> None:
+async def test_insufficient_heating_time_uses_configured_power(hass, freezer) -> None:
     freezer.move_to(_local(2026, 3, 2, 10, 0))
     sensor = _live_sensor(hass, _window_rates(_local(2026, 3, 1, 20, 0)))
     await _add(hass, sensor)
@@ -410,19 +436,19 @@ async def test_learned_peak_is_used_for_future_plan_costs(hass, freezer) -> None
         hass.states.async_set(POWER_ENTITY, value)
         await hass.async_block_till_done()
     assert sensor.diagnostic_attributes["learned_peak_power_w"] == 1800
-    assert sensor.diagnostic_attributes["effective_power_w"] == 1800
+    assert sensor.diagnostic_attributes["effective_power_w"] == 3000
     assert sensor._plan is original_plan
 
     freezer.move_to(_local(2026, 3, 2, 20, 0))
     sensor._price_sensor._rates = _window_rates(_local(2026, 3, 2, 20, 0))
     await sensor._async_generate_plan()
     assert sensor._plan.expected_cost == sum(
-        slot.cost * 1.8 * 0.25 for slot in sensor._plan.selected_slots
+        slot.cost * 3.0 * 0.25 for slot in sensor._plan.selected_slots
     )
     await _remove(sensor)
 
 
-async def test_peak_survives_sample_expiry_and_restart(
+async def test_diagnostic_peak_expires_and_is_not_persisted(
     hass, hass_storage, freezer
 ) -> None:
     freezer.move_to(_local(2026, 3, 2, 10, 0))
@@ -435,12 +461,13 @@ async def test_peak_survives_sample_expiry_and_restart(
     sensor._add_power_sample(dt_util.now(), 1200)
     assert all(value != 3500 for _ts, value in sensor._power_samples)
     await _remove(sensor)
-    assert hass_storage[STORE_KEY]["data"]["peak_power_w"] == 3500
+    assert "peak_power_w" not in hass_storage[STORE_KEY]["data"]
 
     _restore(hass, {})
     restarted = _live_sensor(hass)
     await _add(hass, restarted)
-    assert restarted.diagnostic_attributes["effective_power_w"] == 3500
+    assert restarted.diagnostic_attributes["effective_power_w"] == 3000
+    assert restarted.diagnostic_attributes["learned_peak_power_w"] == 1200
     await _remove(restarted)
 
 
@@ -467,6 +494,23 @@ async def test_changing_power_sensor_discards_previous_history(
     assert all(value == 0 for _ts, value in restarted._power_samples)
     await _remove(restarted)
     assert hass_storage[STORE_KEY]["data"]["power_entity"] == new_entity
+
+
+async def test_migration_discards_stored_lifetime_peak(hass, hass_storage, freezer):
+    freezer.move_to(_local(2026, 3, 2, 10, 0))
+    hass_storage[STORE_KEY] = {
+        "version": 1,
+        "key": STORE_KEY,
+        "data": {"power_entity": POWER_ENTITY, "t": [], "v": [], "peak_power_w": 2612},
+    }
+    _restore(hass, {})
+    sensor = _live_sensor(hass)
+    await _add(hass, sensor)
+    assert sensor.diagnostic_attributes["learned_peak_power_w"] is None
+    await _remove(sensor)
+    stored = hass_storage[STORE_KEY]["data"]
+    assert stored["power_model_version"] == 2
+    assert "peak_power_w" not in stored
 
 
 def test_expired_and_out_of_order_power_samples_are_dropped() -> None:
