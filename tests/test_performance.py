@@ -13,11 +13,13 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from custom_components.energyadvisor.performance import (
+    FORMULA_VERSION,
     ActualSlot,
     DayEvidence,
     Interval,
     aggregate_days,
     baseline_cost,
+    battery_flows,
     battery_value,
     churn_metrics,
     day_bounds,
@@ -25,6 +27,7 @@ from custom_components.energyadvisor.performance import (
     export_loss,
     heater_cost,
     heater_runs,
+    efficiency_fit,
     hindsight_benchmark,
     price_capture,
 )
@@ -37,6 +40,7 @@ from custom_components.energyadvisor.performance_config import (
 )
 from custom_components.energyadvisor.performance_history import (
     build_evidence,
+    split_power_energy,
     counter_intervals,
     statistic_intervals,
     integrate_energy,
@@ -176,8 +180,8 @@ def test_hindsight_respects_ac_power_losses_and_endpoint_inventory():
 
 def test_price_capture_and_battery_value_fixed_data():
     slots = (
-        slot(0, cost=1, imported=2, charged=1, load=1),
-        slot(1, cost=3, imported=0, discharged=1, load=1),
+        slot(0, cost=1, imported=2, charged=1, load=1, power_w=4000.0),
+        slot(1, cost=3, imported=0, discharged=1, load=1, power_w=-4000.0),
     )
     price = price_capture(slots)
     battery = battery_value(slots, EvaluationSettings(efficiency=1))
@@ -806,7 +810,7 @@ def test_archive_roundtrip_and_formula_version_aggregate():
     report = evaluate_day(evidence(), EvaluationSettings())
     older = dict(report, date=(DAY - timedelta(days=1)).isoformat(), formula_version=1)
     aggregate = aggregate_days({report["date"]: report, older["date"]: older}, DAY, 7)
-    assert aggregate["formula_versions"] == {"2": 1, "1": 1}
+    assert aggregate["formula_versions"] == {str(FORMULA_VERSION): 1, "1": 1}
     assert "mixed_formula_versions" in aggregate["flags"]
 
 
@@ -1532,7 +1536,7 @@ async def test_startup_rescores_old_formula_from_archive(hass):
     ):
         await coordinator._rescore_outdated()
     updated = coordinator._state["results"][DAY.isoformat()]
-    assert updated["formula_version"] == 2
+    assert updated["formula_version"] == FORMULA_VERSION
     assert updated["source"] == "archive"
     await coordinator.async_shutdown()
 
@@ -1544,3 +1548,155 @@ def test_partial_capture_uses_observed_portion_only():
     data = build_evidence(DAY, "Europe/Stockholm", entities, recorder, journal)
     assert data.coverage["write_capture"]["coverage"] == 1
     assert "partial_write_capture" in evaluate_day(data, EvaluationSettings())["flags"]
+
+
+def test_split_power_energy_counts_both_directions_within_a_slot():
+    series = (
+        Interval(START, START + 450, 4000.0),
+        Interval(START + 450, START + 900, -2000.0),
+    )
+    charged, discharged = split_power_energy(series, START, START + 900)
+    assert charged == pytest.approx(0.5)
+    assert discharged == pytest.approx(0.25)
+
+
+def test_split_power_energy_needs_coverage_and_scales_the_known_part():
+    assert split_power_energy(
+        (Interval(START, START + 800, 1000.0),), START, START + 900
+    ) == (None, None)
+    charged, discharged = split_power_energy(
+        (
+            Interval(START, START + 850, 1000.0),
+            Interval(START + 850, START + 900, None),
+        ),
+        START,
+        START + 900,
+    )
+    assert charged == pytest.approx(0.25)
+    assert discharged == 0
+
+
+def test_battery_flows_prefer_the_split_and_fall_back_to_mean_power():
+    slots = (
+        slot(0, power_w=0.0, battery_in_kwh=0.5, battery_out_kwh=0.25),
+        slot(1, power_w=-2000.0),
+    )
+    assert battery_flows(slots) == pytest.approx((0.5, 0.75))
+    assert battery_flows((slot(0), slot(1, power_w=None))) is None
+
+
+def test_battery_value_measures_loss_and_efficiency_from_battery_power():
+    slots = (
+        slot(0, charged=1, power_w=4000.0, soc_start=5.0, soc_end=10.0),
+        slot(1, cost=3, discharged=0.9, power_w=-3200.0, soc_start=10.0, soc_end=5.0),
+    )
+    result = battery_value(slots, EvaluationSettings(capacity_kwh=15, efficiency=1))
+    assert result["power_charged_kwh"] == pytest.approx(1.0)
+    assert result["power_discharged_kwh"] == pytest.approx(0.8)
+    assert result["loss_kwh"] == pytest.approx(0.2)
+    assert result["round_trip_efficiency_pct"] == pytest.approx(80)
+    assert result["counter_round_trip_efficiency_pct"] == pytest.approx(90)
+    assert result["efficiency_source"] == "battery_power"
+
+
+def test_battery_value_falls_back_to_counters_without_power_charging():
+    result = battery_value(
+        (slot(0, charged=1, load=1), slot(1, cost=3, discharged=1, load=1)),
+        EvaluationSettings(efficiency=1),
+    )
+    assert result["round_trip_efficiency_pct"] == 100
+    assert result["efficiency_source"] == "energy_counters"
+
+
+def test_efficiency_fit_separates_standby_from_per_kwh_loss():
+    share, standby_kw = 0.06, 0.075
+    days = [
+        (share * t + standby_kw * 24, t, 24.0) for t in (4, 10, 20, 30, 15, 25, 8, 35)
+    ]
+    fit = efficiency_fit(days, 14.25)
+    assert fit["method"] == "standby_split"
+    assert fit["standby_w"] == pytest.approx(75)
+    assert fit["loss_share_per_kwh"] == pytest.approx(share)
+    assert fit["round_trip_efficiency_pct"] == pytest.approx(100 * 0.94 / 1.06)
+    assert fit["reliable"]
+    assert fit["suggested_planner_efficiency_pct"] == 89
+
+
+def test_efficiency_fit_without_variation_treats_all_loss_per_kwh():
+    fit = efficiency_fit([(2.0, 20.0, 24.0), (2.0, 20.0, 24.0)], 14.25)
+    assert fit["method"] == "throughput_only"
+    assert fit["standby_w"] == 0
+    assert fit["loss_share_per_kwh"] == pytest.approx(0.1)
+    assert not fit["reliable"]
+    assert fit["suggested_planner_efficiency_pct"] is None
+
+
+def test_efficiency_fit_rejects_negative_standby_and_needs_cycles():
+    days = [(0.2 * t - 0.01 * 24, t, 24.0) for t in (5, 10, 15, 20, 25, 30, 35)]
+    fit = efficiency_fit(days, 14.25)
+    assert fit["method"] == "throughput_only"
+    assert fit["standby_w"] == 0
+    few_cycles = efficiency_fit([(0.5, 2.0, 24.0 + i % 2) for i in range(10)], 14.25)
+    assert few_cycles["equivalent_full_cycles"] < 2
+    assert not few_cycles["reliable"]
+    assert efficiency_fit([], 14.25)["round_trip_efficiency_pct"] is None
+
+
+def test_rolling_aggregate_publishes_the_efficiency_fit():
+    reports = {}
+    for offset, power in enumerate((2000.0, 3000.0, 4000.0)):
+        slots = tuple(
+            slot(
+                i,
+                power_w=power if i < 16 else (-power * 0.8 if i < 32 else 0.0),
+                soc_start=5.0,
+                soc_end=5.0,
+            )
+            for i in range(96)
+        )
+        report = evaluate_day(evidence(slots=slots), EvaluationSettings())
+        day = (DAY - timedelta(days=offset)).isoformat()
+        reports[day] = dict(report, date=day)
+    fit = aggregate_days(reports, DAY, 30)["battery_efficiency"]
+    assert fit["days"] == 3
+    assert fit["loss_share_per_kwh"] == pytest.approx(0.2 / 1.8)
+    assert fit["round_trip_efficiency_pct"] == pytest.approx(80)
+    assert not fit["reliable"]
+
+
+def test_archived_slots_without_power_split_still_decode():
+    data = evidence()
+    archive = data.to_dict()
+    archive["slots"] = [row[:-2] for row in archive["slots"]]
+    restored = DayEvidence.from_dict(archive)
+    assert restored.slots[0].battery_in_kwh is None
+    assert battery_flows(restored.slots) == (0.0, 0.0)
+
+
+def test_battery_efficiency_sensor_reads_the_rolling_fit():
+    from custom_components.energyadvisor.sensor.performance import (
+        PerformanceBatteryEfficiencySensor,
+    )
+
+    coordinator = SimpleNamespace(
+        data={
+            "rolling_30_days": {
+                "battery_efficiency": {
+                    "round_trip_efficiency_pct": 88.5,
+                    "standby_w": 76.0,
+                    "reliable": True,
+                    "suggested_planner_efficiency_pct": 89,
+                }
+            }
+        }
+    )
+    sensor = PerformanceBatteryEfficiencySensor.__new__(
+        PerformanceBatteryEfficiencySensor
+    )
+    sensor.coordinator = coordinator
+    assert sensor.native_value == 88.5
+    attributes = sensor.extra_state_attributes
+    assert attributes["standby_w"] == 76.0
+    assert attributes["suggested_planner_efficiency_pct"] == 89
+    sensor.coordinator = SimpleNamespace(data=None)
+    assert sensor.native_value is None

@@ -175,6 +175,31 @@ def interval_mean(
     return (total / known if coverage >= 0.9 else None), coverage
 
 
+def split_power_energy(
+    series: tuple[Interval, ...], start: float, end: float
+) -> tuple[float | None, float | None]:
+    """Return the kWh charged and discharged from signed power (W) in a span.
+
+    Positive power charges and negative power discharges, so a charge and a
+    discharge within the span are both counted. Like ``interval_mean`` it
+    needs 90 % coverage, and scales the known part up to the whole span.
+    """
+    charged = discharged = known = 0.0
+    for row in series:
+        seconds = max(0.0, min(end, row.end) - max(start, row.start))
+        value = finite(row.value)
+        if seconds and value is not None:
+            known += seconds
+            if value > 0:
+                charged += value * seconds
+            else:
+                discharged -= value * seconds
+    if known < 0.9 * (end - start) or known <= 0:
+        return None, None
+    scale = (end - start) / known / 3_600_000
+    return charged * scale, discharged * scale
+
+
 def counter_intervals(
     readings: list[dict], role: str, flags: set[str]
 ) -> tuple[Interval, ...]:
@@ -339,6 +364,9 @@ def build_evidence(
         soc_first = value_at(series.get("soc", ()), begin)
         soc_last = value_at(series.get("soc", ()), finish)
         power, _ = interval_mean(series.get("battery_power", ()), begin, finish)
+        battery_in, battery_out = split_power_energy(
+            series.get("battery_power", ()), begin, finish
+        )
         slots.append(
             ActualSlot(
                 start=begin,
@@ -350,6 +378,8 @@ def build_evidence(
                 power_w=power,
                 mode=mode,
                 target_soc=target,
+                battery_in_kwh=battery_in,
+                battery_out_kwh=battery_out,
                 **values,
             )
         )

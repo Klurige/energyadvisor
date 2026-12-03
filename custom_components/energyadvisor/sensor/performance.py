@@ -161,3 +161,58 @@ class PerformanceStatisticSensor(
         if not report:
             return None
         return report.get(self._group, {}).get(self._metric)
+
+
+BATTERY_EFFICIENCY_KEY = "performance_battery_round_trip_efficiency"
+BATTERY_EFFICIENCY_ATTRIBUTES = (
+    "reliable",
+    "suggested_planner_efficiency_pct",
+    "standby_w",
+    "loss_share_per_kwh",
+    "method",
+    "days",
+    "equivalent_full_cycles",
+    "throughput_kwh",
+    "loss_kwh",
+    "residual_kwh",
+)
+
+
+class PerformanceBatteryEfficiencySensor(
+    CoordinatorEntity[PerformanceCoordinator], SensorEntity
+):
+    """The battery's measured per-kWh round trip over the last 30 days.
+
+    Standby draw is fitted separately and left out, so the value is what one
+    more cycle loses. It is only a suggestion: nothing here changes the
+    planner's settings.
+    """
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, entry, device_info) -> None:
+        super().__init__(coordinator)
+        self.entity_description = SensorEntityDescription(
+            key=BATTERY_EFFICIENCY_KEY,
+            translation_key=BATTERY_EFFICIENCY_KEY,
+            state_class=SensorStateClass.MEASUREMENT,
+            native_unit_of_measurement=PERCENTAGE,
+            suggested_display_precision=1,
+            icon="mdi:battery-sync",
+        )
+        self._attr_device_info = device_info
+        self._attr_unique_id = build_sensor_unique_id(entry, BATTERY_EFFICIENCY_KEY)
+
+    def _fit(self) -> dict:
+        rolling = (self.coordinator.data or {}).get("rolling_30_days") or {}
+        return rolling.get("battery_efficiency") or {}
+
+    @property
+    def native_value(self) -> float | None:
+        return self._fit().get("round_trip_efficiency_pct")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        fit = self._fit()
+        return {key: fit.get(key) for key in BATTERY_EFFICIENCY_ATTRIBUTES}

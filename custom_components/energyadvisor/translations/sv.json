@@ -547,6 +547,7 @@
       "performance_stat_tariff_window_peak": { "name": "Effekttopp i tariffönstret" },
       "performance_stat_export_loss": { "name": "Exportförlust" },
       "performance_stat_inverter_writes": { "name": "Växelriktarskrivningar" },
+      "performance_battery_round_trip_efficiency": { "name": "Batteriets verkningsgrad tur och retur (30 dagar)" },
       "grid_resale": {
         "name": "Återexporterad nätenergi"
       },

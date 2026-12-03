@@ -275,7 +275,9 @@ Let `I[t]`, `c[t]` and `r[t]` be imported kWh, import cost and export credit.
 | Price capture | Compare `sum(I*c)/sum(I)` with the duration-weighted average price. Timing savings are `sum(I)*average - sum(I*c)`. Savings percentage is unavailable if the reference cost is non-positive. |
 | Battery value | Discharge serving the house at avoided import price, plus battery export at credit, minus grid-charge cost and the credit forgone by charging from solar. Simultaneous solar/battery flows are allocations, not individually metered provenance. |
 | Spread and cycles | Battery value / discharged AC kWh. Equivalent full cycles use average stored-energy charge/discharge throughput divided by the configured usable SoC window. |
-| Efficiency estimate | `(discharged_AC + change_in_stored_energy * sqrt(configured_efficiency)) / charged_AC`. This is an inventory-corrected estimate, not a laboratory measurement; implausible values are flagged, not clamped. |
+| Efficiency estimate | `(discharged + change_in_stored_energy * sqrt(configured_efficiency)) / charged`, where charged and discharged come from the signed battery power entity (both directions of every quarter-hour are counted). It falls back to the battery energy counters when battery power shows no charging; `efficiency_source` says which was used, and the counter-based figure is kept as `counter_round_trip_efficiency_pct`. Counters on some inverters (for example Huawei) are measured at the cells, so a counter-based figure can read close to 100 %. The daily figure includes standby draw; implausible values are flagged, not clamped. |
+| Battery losses | `loss_kwh = charged − discharged − change_in_stored_energy`, from battery power and the SoC change at the configured capacity. Days with any quarter-hour without battery power have no loss. |
+| Rolling battery efficiency | 30-day least-squares fit of `loss_kwh = b × (charged + discharged) + standby_kw × hours` over days with a measured loss. A kWh charged and discharged again returns `(1 − b)/(1 + b)`: the per-kWh round trip without standby draw, which is the efficiency a battery planner needs. When the days do not vary enough, or the fitted standby is negative, all loss is treated as per-kWh loss (`method: throughput_only`). It is `reliable` with at least 7 days, 2 equivalent full cycles and a value between 50 % and 100 %; only then is `suggested_planner_efficiency_pct` set. It is a suggestion only: evaluation never changes planner settings. |
 | Hindsight benchmark | A separate pure-Python DP minimizes net grid cost using actual load, solar and prices, strict AC power/SoC limits, symmetric efficiency, and the same measured midnight start/end inventory. Optimum is on the discretized grid (which also includes both endpoints); it is not a continuous optimum. No scipy or other dependency is added. |
 | Battery capture | Inventory-adjusted actual value / inventory-adjusted optimum, reported only when the optimum exceeds the score floor. The battery score instead uses the non-negative hindsight gap divided by the greater of the adjusted optimum and the floor. |
 | Baseline / daily savings | Remove battery flows, retain actual non-heater demand and solar, and run the same heater energy in the fixed baseline window at average heater power. `battery_contribution` is battery value including inventory; `savings` is baseline net cost minus actual net cost plus inventory value; `savings_without_battery_contribution` is `savings - battery_contribution`. Daily-savings aggregates use `savings`. An energy amount that cannot fit is flagged. |
@@ -340,7 +342,11 @@ missing required evidence is never treated as inapplicable or neutral.
 
 Seven enabled diagnostic sensors expose yesterday's daily savings, battery score,
 price score, maximum phase current, tariff-window peak, export loss and inverter
-writes for long-term statistics. Statistics start when those sensors exist;
+writes for long-term statistics. An eighth, *Battery round-trip efficiency
+(30 days)*, shows the rolling per-kWh round trip from `rolling_30_days.battery_efficiency`,
+with `reliable`, `suggested_planner_efficiency_pct`, `standby_w`,
+`loss_share_per_kwh`, `method`, `days`, `equivalent_full_cycles`,
+`throughput_kwh`, `loss_kwh` and `residual_kwh` as attributes. Statistics start when those sensors exist;
 historical statistics are not imported. The overall sensor keeps its identity
 and existing planner/heater entities are unchanged. Seven-/30-day
 figures show included/excluded calendar days. Scored-day money, energy and counts

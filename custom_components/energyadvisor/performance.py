@@ -20,7 +20,11 @@ import zlib
 from .performance_config import EvaluationSettings
 
 EPSILON = 1e-8
-FORMULA_VERSION = 2
+# Rolling battery-efficiency fit: the least evidence before a value is reliable.
+EFFICIENCY_MIN_DAYS = 7
+EFFICIENCY_MIN_CYCLES = 2.0
+EFFICIENCY_PLAUSIBLE = (0.5, 1.0)
+FORMULA_VERSION = 3
 EVIDENCE_SCHEMA_VERSION = 2
 HEATER_RUN_FIELDS = (
     "runs",
@@ -89,6 +93,8 @@ class ActualSlot:
     power_w: float | None = None
     mode: str | None = None
     target_soc: float | None = None
+    battery_in_kwh: float | None = None
+    battery_out_kwh: float | None = None
 
     @property
     def hours(self) -> float:
@@ -404,11 +410,20 @@ def battery_value(slots: tuple[ActualSlot, ...], settings: EvaluationSettings) -
             / 100
         )
     eta = math.sqrt(settings.efficiency)
-    efficiency = (
+    counter_efficiency = (
         (discharged + delta * eta) / charged
         if charged > EPSILON and delta is not None
         else None
     )
+    flows = battery_flows(slots)
+    ac_in = ac_out = loss = None
+    efficiency = counter_efficiency
+    if flows is not None:
+        ac_in, ac_out = flows
+        if delta is not None:
+            loss = ac_in - ac_out - delta
+            if ac_in > EPSILON:
+                efficiency = (ac_out + delta * eta) / ac_in
     usable_capacity = (
         settings.capacity_kwh * (settings.max_soc - settings.min_soc) / 100
     )
@@ -430,8 +445,119 @@ def battery_value(slots: tuple[ActualSlot, ...], settings: EvaluationSettings) -
             100 * efficiency if efficiency is not None else None
         ),
         "efficiency_reliable": efficiency is not None and 0 <= efficiency <= 1.05,
+        "efficiency_source": (
+            "battery_power"
+            if loss is not None and ac_in > EPSILON
+            else ("energy_counters" if counter_efficiency is not None else None)
+        ),
+        "counter_round_trip_efficiency_pct": (
+            100 * counter_efficiency if counter_efficiency is not None else None
+        ),
+        "power_charged_kwh": ac_in,
+        "power_discharged_kwh": ac_out,
+        "loss_kwh": loss,
         "inventory_change_kwh": delta,
     }
+
+
+def battery_flows(slots: tuple[ActualSlot, ...]) -> tuple[float, float] | None:
+    """Return the day's energy in and out of the battery from its power sensor.
+
+    Each slot uses the energy split into charging and discharging when the
+    evidence has it, and otherwise the slot's mean signed power, which nets a
+    charge and a discharge within the same slot. A day with any slot without
+    battery power gives ``None``: a gap would hide losses.
+    """
+    if not slots:
+        return None
+    charged = discharged = 0.0
+    for slot in slots:
+        if slot.battery_in_kwh is not None and slot.battery_out_kwh is not None:
+            charged += float(slot.battery_in_kwh)
+            discharged += float(slot.battery_out_kwh)
+        elif slot.power_w is not None:
+            energy = float(slot.power_w) / 1000 * slot.hours
+            charged += max(energy, 0.0)
+            discharged += max(-energy, 0.0)
+        else:
+            return None
+    return charged, discharged
+
+
+def efficiency_fit(days: list[tuple[float, float, float]], usable_kwh: float) -> dict:
+    """Split battery losses into standby power and a per-kWh round trip.
+
+    ``days`` holds ``(loss_kwh, throughput_kwh, hours)`` per day, where the loss
+    is energy in minus energy out minus the change in stored energy and the
+    throughput is energy in plus energy out. A least-squares fit of
+    ``loss = b * throughput + standby_kw * hours`` gives the loss share ``b``
+    of each kWh moved; a kWh charged then returns ``(1 - b) / (1 + b)``. That
+    round trip excludes standby draw, which the battery uses whether it cycles
+    or not, so it is the figure a planner deciding on one more cycle needs.
+    When the days do not vary enough to separate the two, or the standby fit is
+    negative, all loss is treated as per-kWh loss (``method`` says which).
+    """
+    throughput = sum(t for _, t, _ in days)
+    cycles = throughput / (2 * usable_kwh) if usable_kwh > EPSILON else None
+    result = {
+        "days": len(days),
+        "throughput_kwh": throughput,
+        "equivalent_full_cycles": cycles,
+        "loss_kwh": sum(loss for loss, _, _ in days),
+        "loss_share_per_kwh": None,
+        "standby_w": None,
+        "round_trip_efficiency_pct": None,
+        "method": None,
+        "residual_kwh": None,
+        "reliable": False,
+        "suggested_planner_efficiency_pct": None,
+    }
+    if not days or throughput <= EPSILON:
+        return result
+    stt = sum(t * t for _, t, _ in days)
+    shh = sum(h * h for _, _, h in days)
+    sth = sum(t * h for _, t, h in days)
+    slt = sum(loss * t for loss, t, _ in days)
+    slh = sum(loss * h for loss, _, h in days)
+    determinant = stt * shh - sth * sth
+    share = standby_kw = None
+    method = "throughput_only"
+    if len(days) >= 3 and determinant > 1e-6 * stt * shh:
+        share = (slt * shh - slh * sth) / determinant
+        standby_kw = (stt * slh - sth * slt) / determinant
+        method = "standby_split"
+        if standby_kw < 0 or share < 0:
+            share = standby_kw = None
+            method = "throughput_only"
+    if share is None:
+        share, standby_kw = slt / stt, 0.0
+    residual = math.sqrt(
+        sum((loss - share * t - standby_kw * h) ** 2 for loss, t, h in days) / len(days)
+    )
+    efficiency = (1 - share) / (1 + share) if share > -1 else None
+    reliable = (
+        efficiency is not None
+        and len(days) >= EFFICIENCY_MIN_DAYS
+        and cycles is not None
+        and cycles >= EFFICIENCY_MIN_CYCLES
+        and EFFICIENCY_PLAUSIBLE[0] <= efficiency <= EFFICIENCY_PLAUSIBLE[1]
+    )
+    result.update(
+        {
+            "loss_share_per_kwh": share,
+            "standby_w": 1000 * standby_kw,
+            "round_trip_efficiency_pct": (
+                100 * efficiency if efficiency is not None else None
+            ),
+            "method": method,
+            "residual_kwh": residual,
+            "reliable": reliable,
+            "suggested_planner_efficiency_pct": (
+                round(100 * efficiency) if reliable else None
+            ),
+        }
+    )
+    return result
 
 
 def adherence(slots: tuple[ActualSlot, ...], settings: EvaluationSettings) -> dict:
@@ -1373,21 +1499,21 @@ def aggregate_days(results: dict[str, dict], anchor: date, days: int) -> dict:
         {
             "capture_ratio_pct": result["battery_capture_ratio_pct"],
             "spread_per_kwh": result["battery_spread_per_kwh"],
-            "round_trip_efficiency_pct": (
-                100
-                * (
-                    discharged
-                    + sum(
-                        (r["battery"].get("inventory_change_kwh") or 0)
-                        * math.sqrt(r["assumptions"]["efficiency"])
-                        for r in scored
-                    )
-                )
-                / charged
-                if charged > EPSILON
-                else None
-            ),
+            "round_trip_efficiency_pct": _window_efficiency(scored),
         }
+    )
+    result["battery_efficiency"] = efficiency_fit(
+        [
+            (
+                r["battery"]["loss_kwh"],
+                r["battery"]["power_charged_kwh"]
+                + r["battery"]["power_discharged_kwh"],
+                r["duration_hours"],
+            )
+            for r in window
+            if r.get("battery", {}).get("loss_kwh") is not None
+        ],
+        _usable_kwh(window),
     )
     reference = sum(
         r["price_capture"]["import_kwh"] * r["price_capture"]["time_weighted_cost"]
@@ -1501,3 +1627,40 @@ def aggregate_days(results: dict[str, dict], anchor: date, days: int) -> dict:
         )
     }
     return result
+
+
+def _usable_kwh(rows: list[dict]) -> float:
+    """Return the usable battery window of the newest report that has one."""
+    for row in rows:
+        assumptions = row.get("assumptions") or {}
+        if None not in (
+            assumptions.get("capacity_kwh"),
+            assumptions.get("min_soc"),
+            assumptions.get("max_soc"),
+        ):
+            return (
+                assumptions["capacity_kwh"]
+                * (assumptions["max_soc"] - assumptions["min_soc"])
+                / 100
+            )
+    return 0.0
+
+
+def _window_efficiency(rows: list[dict]) -> float | None:
+    """Return the window's energy-balance efficiency in percent.
+
+    Days measured with battery power use those flows; older reports fall back
+    to the energy counters, as their daily figure did.
+    """
+    charged = discharged = 0.0
+    for row in rows:
+        battery = row["battery"]
+        delta = battery.get("inventory_change_kwh") or 0
+        stored = delta * math.sqrt(row["assumptions"]["efficiency"])
+        if battery.get("power_charged_kwh") is not None:
+            charged += battery["power_charged_kwh"]
+            discharged += battery["power_discharged_kwh"] + stored
+        else:
+            charged += battery.get("charged_kwh") or 0
+            discharged += (battery.get("discharged_kwh") or 0) + stored
+    return 100 * discharged / charged if charged > EPSILON else None

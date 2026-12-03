@@ -548,6 +548,7 @@
       "performance_stat_tariff_window_peak": { "name": "Tariff-window peak" },
       "performance_stat_export_loss": { "name": "Export loss" },
       "performance_stat_inverter_writes": { "name": "Inverter writes" },
+      "performance_battery_round_trip_efficiency": { "name": "Battery round-trip efficiency (30 days)" },
       "grid_resale": {
         "name": "Grid energy re-exported"
       },
