@@ -31,8 +31,10 @@ jobs:
         - uses: "actions/setup-python@v6"
           with:
             python-version: "3.x"
-        - run: python3 -m pip install black
+        - run: python3 -m pip install black "ruff==0.17.5"
         - run: black --check .
+        # Same version as locally, so CI flags exactly what ruff check does.
+        - run: ruff check --no-cache .
 
   test:
     runs-on: ubuntu-latest
