@@ -1,9 +1,11 @@
 """Accounting, persistence and HA boundaries for the grid resale ledger."""
 
+import asyncio
 import csv
 from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -953,10 +955,50 @@ async def test_export_download_requires_authentication(
     assert "intervals,2025" in await response.text()
 
 
-async def test_backup_hooks_pause_ledger_with_no_wal_side_files(hass, ledger):
-    """A backup must never list -wal/-shm files that vanish before archiving."""
-    import threading
+@pytest.fixture
+def backup_gate():
+    """Fail the test, and free the ledger, if a test leaves the gate paused."""
+    from custom_components.energyadvisor.grid_resale import BACKUP_GATE
 
+    yield BACKUP_GATE
+    leaked = BACKUP_GATE.paused
+    BACKUP_GATE.resume(BACKUP_GATE._owner)
+    assert not leaked
+
+
+def hold_session(gate):
+    """Keep one ledger session open until the returned event is set.
+
+    Errors raised while leaving the session are collected in the list.
+    """
+    entered, release, errors = threading.Event(), threading.Event(), []
+
+    def run():
+        try:
+            with gate.session():
+                entered.set()
+                release.wait(5)
+        except RuntimeError as err:
+            errors.append(err)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert entered.wait(5)
+    return thread, release, errors
+
+
+async def wait_until_resumed(gate):
+    for _ in range(250):
+        if not gate.paused:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("ledger stayed paused")
+
+
+async def test_backup_hooks_pause_ledger_with_no_wal_side_files(
+    hass, ledger, backup_gate
+):
+    """A backup must never list -wal/-shm files that vanish before archiving."""
     from custom_components.energyadvisor import backup
 
     forecast_path = ledger.path.parent / "forecast.db"
@@ -982,6 +1024,113 @@ async def test_backup_hooks_pause_ledger_with_no_wal_side_files(hass, ledger):
     writer.join(5)
     assert not writer.is_alive()
     assert ledger.latest_end() == BASE + HOUR
-    await backup.async_post_backup(hass)  # a stray resume is harmless
+    await backup.async_post_backup(hass)  # a second resume does nothing
+    assert not backup_gate.paused
     forecast.close()
     hass.data[DOMAIN].pop("entry")
+
+
+async def test_failed_backup_never_releases_a_running_ledger_write(
+    hass, ledger, backup_gate, monkeypatch
+):
+    """HA runs post-backup after a failed pre-backup; it must not free the gate."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.energyadvisor import backup
+
+    monkeypatch.setattr(backup, "PAUSE_TIMEOUT_SECONDS", 0.1)
+    holder, release, errors = hold_session(backup_gate)
+
+    with pytest.raises(HomeAssistantError, match="stayed busy"):
+        await backup.async_pre_backup(hass)
+    assert not backup_gate.paused
+    await backup.async_post_backup(hass)
+
+    # The running session must close without an error.
+    release.set()
+    await hass.async_add_executor_job(holder.join, 5)
+    assert not holder.is_alive() and not errors
+    await hass.async_add_executor_job(add, ledger, 0, values(imported=1.0))
+    assert ledger.latest_end() == BASE + HOUR
+
+
+async def test_sessions_wait_while_backup_drains_and_continue_after_timeout(
+    hass, ledger, backup_gate, monkeypatch
+):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.energyadvisor import backup
+
+    monkeypatch.setattr(backup, "PAUSE_TIMEOUT_SECONDS", 0.5)
+    holder, release, _ = hold_session(backup_gate)
+    pre = hass.async_create_task(backup.async_pre_backup(hass))
+    await asyncio.sleep(0.1)
+    writer = threading.Thread(target=add, args=(ledger, 0, values(imported=1.0)))
+    writer.start()
+    writer.join(0.1)
+    assert writer.is_alive()  # held back so the backup can drain
+
+    with pytest.raises(HomeAssistantError):
+        await pre
+    await hass.async_add_executor_job(writer.join, 5)
+    assert not writer.is_alive()
+    release.set()
+    holder.join(5)
+    assert ledger.latest_end() == BASE + HOUR
+
+
+async def test_cancelled_pre_backup_does_not_leave_ledger_paused(
+    hass, ledger, backup_gate
+):
+    from custom_components.energyadvisor import backup
+
+    holder, release, _ = hold_session(backup_gate)
+    pre = hass.async_create_task(backup.async_pre_backup(hass))
+    await asyncio.sleep(0.1)
+    pre.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pre
+
+    # The worker thread completes the pause once the session closes; the
+    # cancelled backup must undo it.
+    release.set()
+    holder.join(5)
+    await wait_until_resumed(backup_gate)
+    await backup.async_post_backup(hass)
+    await hass.async_add_executor_job(add, ledger, 0, values(imported=1.0))
+    assert ledger.latest_end() == BASE + HOUR
+
+
+async def test_pre_backup_resumes_ledger_when_checkpointing_fails(
+    hass, ledger, backup_gate, monkeypatch
+):
+    from custom_components.energyadvisor import backup
+
+    hass.data.setdefault(DOMAIN, {})["entry"] = SimpleNamespace(
+        solar_coordinator=SimpleNamespace(_db=object()), household_coordinator=None
+    )
+    monkeypatch.setattr(backup, "_checkpoint", MagicMock(side_effect=RuntimeError))
+    try:
+        with pytest.raises(RuntimeError):
+            await backup.async_pre_backup(hass)
+        assert not backup_gate.paused
+        await backup.async_post_backup(hass)
+        await hass.async_add_executor_job(add, ledger, 0, values(imported=1.0))
+    finally:
+        hass.data[DOMAIN].pop("entry")
+
+
+def test_backup_gate_resumes_only_for_its_own_token():
+    from custom_components.energyadvisor.grid_resale import BackupGate
+
+    gate = BackupGate()
+    token = gate.pause(timeout=1)
+    assert token is not None
+    assert gate.pause(timeout=0) is None  # already paused
+    gate.resume(object())
+    gate.resume(None)
+    assert gate.paused
+    gate.resume(token)
+    assert not gate.paused
+    gate.resume(token)  # stale token does nothing
+    assert not gate.paused

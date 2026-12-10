@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -107,25 +108,72 @@ def year_segments(start: datetime, end: datetime):
         start = stop
 
 
-# Held for every ledger connection and, while a Home Assistant backup runs,
-# by the backup hooks. Ledgers open a WAL connection per operation, so their
-# -wal/-shm side files appear and vanish; a backup that lists them and then
-# finds them gone fails. With the gate held no connection is open, all data
-# is in the main file and the side files are absent for the whole backup.
-_BACKUP_GATE = threading.Lock()
+class BackupGate:
+    """Keep ledger connections closed while a Home Assistant backup runs.
+
+    Ledgers open a WAL connection per operation, so their -wal/-shm side files
+    appear and vanish; a backup that lists them and then finds them gone fails.
+    While the gate is paused no connection is open: all data is in the main
+    file and the side files are absent for the whole backup.
+
+    Only the caller that paused the gate can resume it, with the token that
+    pause() returned. A resume from anyone else, or a second one, does nothing.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._open_sessions = 0
+        self._owner: object | None = None
+
+    @property
+    def paused(self) -> bool:
+        with self._condition:
+            return self._owner is not None
+
+    @contextmanager
+    def session(self) -> Iterator[None]:
+        """Wait while paused, then count the caller as an open session."""
+        with self._condition:
+            while self._owner is not None:
+                self._condition.wait()
+            self._open_sessions += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._open_sessions -= 1
+                self._condition.notify_all()
+
+    def pause(self, timeout: float) -> object | None:
+        """Hold new sessions, wait for open ones to close, return the token.
+
+        Returns None, and lets sessions continue, when open sessions do not
+        close within the timeout or the gate is already paused.
+        """
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            if self._owner is not None:
+                return None
+            token = self._owner = object()
+            while self._open_sessions:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._owner = None
+                    self._condition.notify_all()
+                    return None
+                self._condition.wait(remaining)
+            return token
+
+    def resume(self, token: object | None) -> None:
+        """Let sessions continue if the token is the one that paused the gate."""
+        with self._condition:
+            if token is None or token is not self._owner:
+                return
+            self._owner = None
+            self._condition.notify_all()
 
 
-def pause_for_backup(timeout: float = 300) -> bool:
-    """Block until no ledger connection is open, then keep new ones waiting."""
-    return _BACKUP_GATE.acquire(timeout=timeout)
-
-
-def resume_after_backup() -> None:
-    """Let ledger operations continue; harmless when not paused."""
-    try:
-        _BACKUP_GATE.release()
-    except RuntimeError:
-        pass
+BACKUP_GATE = BackupGate()
 
 
 class ResaleLedger:
@@ -137,7 +185,7 @@ class ResaleLedger:
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
         """Open a connection that is closed before a backup may start."""
-        with _BACKUP_GATE:
+        with BACKUP_GATE.session():
             conn = sqlite3.connect(self.path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
