@@ -245,7 +245,8 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
     @callback
     def _capture_plans(self) -> None:
         now = dt_util.utcnow().timestamp()
-        for rate in self.price._rates:
+        rates = self.price.rates
+        for rate in rates:
             cost, credit = finite(rate.get("cost")), finite(rate.get("credit"))
             if cost is None or credit is None:
                 continue
@@ -257,13 +258,13 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                     "end": end,
                     "cost": cost,
                     "credit": credit,
-                    "currency": self.price._currency,
+                    "currency": self.price.currency,
                 }
         if self.battery.available:
             current = next(
                 (
                     rate
-                    for rate in self.price._rates
+                    for rate in rates
                     if rate["start"].timestamp() <= now < rate["end"].timestamp()
                 ),
                 None,
@@ -758,7 +759,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                     return previous
             result["evaluated_at"] = dt_util.utcnow().isoformat()
             result["source_entities"] = dict(self.entities)
-            result["currency"] = self.price._currency or self.entry.options.get(
+            result["currency"] = self.price.currency or self.entry.options.get(
                 "currency"
             )
             for index, text in enumerate(result["top_losses"]):

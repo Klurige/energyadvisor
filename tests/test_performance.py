@@ -545,7 +545,7 @@ async def test_evaluation_is_idempotent_and_persists_results(hass):
     coordinator = PerformanceCoordinator(
         hass,
         SimpleNamespace(options={}, entry_id="test"),
-        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.price", currency="SEK"),
         SimpleNamespace(entity_id="sensor.plan"),
         SimpleNamespace(entity_id="binary_sensor.heater"),
         SimpleNamespace(entity_id="sensor.diagnostics"),
@@ -884,7 +884,7 @@ async def test_observer_counts_requests_but_does_not_call_control_services(hass)
         PerformanceCoordinator,
     )
 
-    price = SimpleNamespace(_rates=[], _currency="SEK")
+    price = SimpleNamespace(rates=[], currency="SEK")
     battery = SimpleNamespace(available=False)
     heater = SimpleNamespace()
     entry = SimpleNamespace(options={}, entry_id="test")
@@ -1223,7 +1223,7 @@ async def test_archive_rescores_without_recorder_and_reports_missing_archive(has
     coordinator = PerformanceCoordinator(
         hass,
         entry,
-        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.price", currency="SEK"),
         SimpleNamespace(entity_id="sensor.plan"),
         SimpleNamespace(entity_id="binary_sensor.heater"),
         SimpleNamespace(entity_id="sensor.diagnostics"),
@@ -1446,7 +1446,7 @@ async def test_empty_recorder_classifies_unrecoverable_with_retention_reason(has
     coordinator = PerformanceCoordinator(
         hass,
         entry,
-        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.price", currency="SEK"),
         SimpleNamespace(entity_id="sensor.plan"),
         SimpleNamespace(entity_id="binary_sensor.heater"),
         SimpleNamespace(entity_id="sensor.diagnostics"),
@@ -1488,7 +1488,7 @@ async def test_startup_rescores_old_formula_from_archive(hass):
     coordinator = PerformanceCoordinator(
         hass,
         SimpleNamespace(options={}, entry_id="test"),
-        SimpleNamespace(entity_id="sensor.price", _currency="SEK"),
+        SimpleNamespace(entity_id="sensor.price", currency="SEK"),
         SimpleNamespace(entity_id="sensor.plan"),
         SimpleNamespace(entity_id="binary_sensor.heater"),
         SimpleNamespace(entity_id="sensor.diagnostics"),

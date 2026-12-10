@@ -679,3 +679,17 @@ async def test_rates_version_changes_only_with_new_or_purged_slots(
     freezer.move_to(now + datetime.timedelta(days=1))
     await sensor_instance._refresh_sensor_state()  # yesterday's slots purged
     assert sensor_instance.rates_version == version + 1
+
+
+def test_rates_and_currency_are_public_and_rates_is_a_snapshot(sensor_instance):
+    first = {"start": datetime.datetime(2025, 1, 1, tzinfo=datetime.UTC)}
+    sensor_instance._rates = [first]
+    sensor_instance._currency = "SEK"
+
+    rates = sensor_instance.rates
+    # The sensor replaces and purges its slots in place as prices arrive.
+    sensor_instance._rates.clear()
+
+    assert rates == (first,)
+    assert sensor_instance.rates == ()
+    assert sensor_instance.currency == "SEK"

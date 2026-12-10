@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import datetime
 import logging
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -184,6 +185,20 @@ class PriceSensor(SensorEntity):
             "PriceSensor initialized for prices sensor %s",
             self._nordpool_prices_sensor,
         )
+
+    @property
+    def rates(self) -> tuple[dict[str, Any], ...]:
+        """Return the current rate slots, oldest first.
+
+        A snapshot: the sensor replaces and purges its slots as prices arrive,
+        so a reader that awaits must not keep iterating the live list.
+        """
+        return tuple(self._rates)
+
+    @property
+    def currency(self) -> str | None:
+        """Return the price currency, from Nord Pool or the entry's options."""
+        return self._currency
 
     @property
     def has_rates(self) -> bool:

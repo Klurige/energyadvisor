@@ -307,7 +307,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
     def _latest_price_end_ts(self) -> float | None:
         ends = [
             rate["end"].timestamp()
-            for rate in self._price_sensor._rates
+            for rate in self._price_sensor.rates
             if isinstance(rate.get("end"), datetime)
         ]
         return max(ends, default=None)
@@ -818,7 +818,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
                 min(24.0, math.ceil(estimate.required_hours * 4) / 4),
             )
 
-        rates = list(self._price_sensor._rates)
+        rates = list(self._price_sensor.rates)
         previous = self._plan
         fixed_slots = (
             [

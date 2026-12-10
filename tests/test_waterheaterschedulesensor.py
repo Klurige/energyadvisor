@@ -156,7 +156,7 @@ def _live_sensor(hass, rates: list[dict] | None = None) -> WaterHeaterScheduleSe
     hass.states.async_set(HUMIDITY_ENTITY, "50")
     entry = SimpleNamespace(entry_id="test", unique_id="test", options=SCHEDULE_OPTIONS)
     price_sensor = SimpleNamespace(
-        _rates=rates or [],
+        rates=rates or [],
         async_add_update_listener=MagicMock(return_value=lambda: None),
     )
     sensor = WaterHeaterScheduleSensor(hass, entry, None, price_sensor)
@@ -252,7 +252,7 @@ async def test_plan_without_prices_is_retried_but_a_real_plan_stays_fixed(
     assert sensor._plan.incomplete_reason == "insufficient_slots"
     assert not sensor.available
 
-    sensor._price_sensor._rates = _window_rates(_local(2026, 3, 1, 20, 0))
+    sensor._price_sensor.rates = _window_rates(_local(2026, 3, 1, 20, 0))
     price_listener = sensor._price_sensor.async_add_update_listener.call_args.args[0]
     price_listener()
     await hass.async_block_till_done()
@@ -261,8 +261,8 @@ async def test_plan_without_prices_is_retried_but_a_real_plan_stays_fixed(
     assert sensor.available
 
     # New prices mid-window must not cause the heater to run a second time.
-    sensor._price_sensor._rates = [
-        {**rate, "cost": 10 - rate["cost"]} for rate in sensor._price_sensor._rates
+    sensor._price_sensor.rates = [
+        {**rate, "cost": 10 - rate["cost"]} for rate in sensor._price_sensor.rates
     ]
     price_listener()
     await hass.async_block_till_done()
@@ -441,7 +441,7 @@ async def test_insufficient_heating_time_uses_configured_power(hass, freezer) ->
     assert sensor._plan is original_plan
 
     freezer.move_to(_local(2026, 3, 2, 20, 0))
-    sensor._price_sensor._rates = _window_rates(_local(2026, 3, 2, 20, 0))
+    sensor._price_sensor.rates = _window_rates(_local(2026, 3, 2, 20, 0))
     await sensor._async_generate_plan()
     assert sensor._plan.expected_cost == sum(
         slot.cost * 3.0 * 0.25 for slot in sensor._plan.selected_slots
@@ -538,7 +538,7 @@ async def test_plan_short_of_prices_is_completed_when_later_prices_arrive(
     assert len(early.selected_slots) == 16
 
     freezer.move_to(_local(2026, 3, 1, 21, 5))
-    sensor._price_sensor._rates = all_rates
+    sensor._price_sensor.rates = all_rates
     price_listener = sensor._price_sensor.async_add_update_listener.call_args.args[0]
     price_listener()
     await hass.async_block_till_done()
@@ -552,7 +552,7 @@ async def test_plan_short_of_prices_is_completed_when_later_prices_arrive(
     assert set(started) <= set(plan.selected_slots)
 
     # A complete plan stays fixed when prices change again.
-    sensor._price_sensor._rates = [{**rate, "cost": 1.0} for rate in all_rates]
+    sensor._price_sensor.rates = [{**rate, "cost": 1.0} for rate in all_rates]
     price_listener()
     await hass.async_block_till_done()
     assert sensor._plan is plan
