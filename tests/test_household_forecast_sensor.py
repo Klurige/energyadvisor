@@ -14,13 +14,15 @@ from custom_components.energyadvisor.const import (
     CONF_EXCLUDE_FROM_RECORDING,
 )
 from custom_components.energyadvisor.coordinators.household_forecast_coordinator import (
+    HouseholdForecastCoordinator,
+)
+from custom_components.energyadvisor.coordinators.household_model import (
     FORECAST_SLOT_COUNT,
     SLOT_MINUTES,
     STATIC_LOAD_FORECAST_KW,
     STATIC_LOAD_FORECAST_W,
     STATIC_REASON,
     STORE_MODE,
-    HouseholdForecastCoordinator,
 )
 from custom_components.energyadvisor.sensor.householdforecastsensor import (
     BaseLoadSensor,

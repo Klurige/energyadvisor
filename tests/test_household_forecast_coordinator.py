@@ -28,12 +28,14 @@ from custom_components.energyadvisor.const import (
     CONF_WATER_HEATER_POWER_W,
 )
 from custom_components.energyadvisor.coordinators.household_forecast_coordinator import (
+    HouseholdForecastCoordinator,
+)
+from custom_components.energyadvisor.coordinators.household_model import (
     DB_SCHEMA_VERSION,
     FORECAST_SLOT_COUNT,
     METER_ENTITY_META_KEY,
     STATIC_LOAD_FORECAST_KW,
     STATIC_REASON,
-    HouseholdForecastCoordinator,
     _WeightedStats,
 )
 
@@ -2045,7 +2047,9 @@ async def test_raw_samples_are_written_in_batches_and_before_reads(
 
     coordinator._write_raw_rows_sync = recording_write
     first = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
-    with patch(f"{_COORDINATOR_MODULE}.async_call_later") as call_later:
+    with patch(
+        "custom_components.energyadvisor.coordinators.household_capture.async_call_later"
+    ) as call_later:
         for minute in range(5):
             await _capture_meter(
                 coordinator,
