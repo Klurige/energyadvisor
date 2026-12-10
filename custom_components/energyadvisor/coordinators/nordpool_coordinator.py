@@ -22,6 +22,18 @@ from homeassistant.util import dt as dt_util
 _LOGGER = logging.getLogger(__name__)
 
 
+def seconds_until_local(now: datetime, days_ahead: int, hour: int) -> float:
+    """Return the seconds from now until hour:00 local time, days_ahead days on.
+
+    Subtracting datetimes of one zone gives the wall-clock difference, an hour
+    off across a DST change; timestamps give the real one.
+    """
+    target = (now + timedelta(days=days_ahead)).replace(
+        hour=hour, minute=0, second=0, microsecond=0, fold=0
+    )
+    return target.timestamp() - now.timestamp()
+
+
 class NordpoolDataCoordinator:
     """Coordinate Nordpool fetches and payload delivery.
 
@@ -410,20 +422,14 @@ class NordpoolDataCoordinator:
                 next_delay_seconds = 120
                 new_log_state_name = f"RETRYING_TOMORROW_DATA_ACTIVE_IN_120S (last_fetch_status: {call_status}, op_attempted: {current_operation_type})"
             else:  # Before 13:00, wait until 13:00 to start fetching tomorrow's data.
-                next_run_time_target = time_13h00
-                next_delay_seconds = max(
-                    0.1, (next_run_time_target - hass_now).total_seconds()
-                )
+                next_delay_seconds = max(0.1, seconds_until_local(hass_now, 0, 13))
                 new_log_state_name = f"WAIT_UNTIL_13:00_FOR_TOMORROW (last_fetch_status: {call_status}, op_attempted: {current_operation_type})"
         else:
             # Both today's and tomorrow's data are OK and up-to-date.
             _LOGGER.info(
                 f"Data for today ({current_hass_date}) and tomorrow ({expected_tomorrows_date}) are up-to-date."
             )
-            next_day_13h00 = (hass_now + timedelta(days=1)).replace(
-                hour=13, minute=0, second=0, microsecond=0
-            )
-            next_delay_seconds = max(0.1, (next_day_13h00 - hass_now).total_seconds())
+            next_delay_seconds = max(0.1, seconds_until_local(hass_now, 1, 13))
             new_log_state_name = "DAILY_SCHEDULE_NEXT_CHECK_TOMORROW_13:00"
 
         # Cancel previous task and schedule next one

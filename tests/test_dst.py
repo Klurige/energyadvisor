@@ -164,3 +164,20 @@ def test_solar_forecast_ends_at_local_midnight_after_tomorrow_on_fall_back():
     assert len(entries) == 196
     assert ends[-1] == "2026-10-27T00:00"
     assert ends.count("2026-10-25T02:15") == 2
+
+
+@pytest.mark.parametrize(
+    ("now", "hours"),
+    [
+        (datetime(2026, 3, 28, 13, 0, tzinfo=TZ), 23),
+        (datetime(2026, 10, 24, 13, 0, tzinfo=TZ), 25),
+        (datetime(2026, 6, 1, 13, 0, tzinfo=TZ), 24),
+    ],
+)
+def test_nordpool_waits_until_13_local_tomorrow_across_dst(now, hours):
+    from custom_components.energyadvisor.coordinators.nordpool_coordinator import (
+        seconds_until_local,
+    )
+
+    assert seconds_until_local(now, 1, 13) == hours * 3600
+    assert seconds_until_local(now.replace(hour=1), 0, 13) == 12 * 3600
