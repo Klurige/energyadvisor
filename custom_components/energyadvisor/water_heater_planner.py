@@ -968,7 +968,9 @@ def _extract_price_slot(
     if end is None:
         end = start + timedelta(minutes=SLOT_MINUTES)
 
-    if end - start != timedelta(minutes=SLOT_MINUTES):
+    # Compare instants: a slot ending in the hour repeated when the clocks go
+    # back has a negative wall-clock length.
+    if end.timestamp() - start.timestamp() != SLOT_MINUTES * 60:
         return None
 
     cost = _finite_non_negative(slot.get("cost"))
@@ -1058,7 +1060,8 @@ def plan_state_at(now_local: datetime, plan: SchedulePlan | None) -> str:
     """Return recommended state for current time from fixed ON slots."""
     if plan is None:
         return "off"
+    now_ts = now_local.timestamp()
     for slot in plan.selected_slots:
-        if slot.start <= now_local < slot.end:
+        if slot.start.timestamp() <= now_ts < slot.end.timestamp():
             return "on"
     return "off"

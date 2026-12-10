@@ -3,7 +3,7 @@
 The coordinator stores raw meter history in SQLite and rebuilds a seasonal
 baseline forecast from retained slot rows once enough history is available.
 Until then it keeps a cold-start fallback profile so the sensor always
-publishes a full 192-slot contract.
+publishes a slot for every quarter hour of today and tomorrow.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ from ..const import (
     CONF_WATER_HEATER_POWER_ENTITY,
     CONF_WATER_HEATER_POWER_W,
 )
+from ..util import local_day_slot_starts_utc, slot_index_at
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ STORE_MODE = "static"
 DB_SCHEMA_VERSION = 2
 SLOT_MINUTES = 15
 FORECAST_HOURS = 48
+# Slots on a day without a DST change; DST days have 4 fewer or more.
 FORECAST_SLOT_COUNT = int((FORECAST_HOURS * 60) / SLOT_MINUTES)
 FORECAST_COLD_START_MIN_FINALIZED_SLOTS = 24
 FORECAST_MIN_HISTORY_DAYS = 7
@@ -448,7 +450,7 @@ class HouseholdForecastCoordinator:
         slot that actually covers "now" rather than assuming index 0.
         """
         index = self._current_slot_index_local()
-        if slots and 0 <= index < len(slots):
+        if index is not None and slots and 0 <= index < len(slots):
             try:
                 return round(float(slots[index][key]), 3)
             except (KeyError, TypeError, ValueError):
@@ -458,7 +460,7 @@ class HouseholdForecastCoordinator:
     def _current_slot_load_kw(self, slots: list[dict[str, object]]) -> float | None:
         """Return the household-only load of the slot covering the current time."""
         index = self._current_slot_index_local()
-        if slots and 0 <= index < len(slots):
+        if index is not None and slots and 0 <= index < len(slots):
             try:
                 slot = slots[index]
                 return round(float(slot["household_only"]), 3)
@@ -466,11 +468,18 @@ class HouseholdForecastCoordinator:
                 pass
         return None
 
-    def _current_slot_index_local(self, now: datetime | None = None) -> int:
-        """Return the index of the slot covering the current local time."""
-        local_now = dt_util.as_local(now) if now is not None else dt_util.now()
-        minutes_since_midnight = local_now.hour * 60 + local_now.minute
-        return minutes_since_midnight // SLOT_MINUTES
+    def _current_slot_index_local(self, now: datetime | None = None) -> int | None:
+        """Return the index of the slot covering now in today's slot grid.
+
+        The grid steps in UTC from local midnight, so on DST days the index is
+        not the wall-clock minutes since midnight divided by the slot length.
+        """
+        now_utc = dt_util.as_utc(now if now is not None else dt_util.now())
+        return slot_index_at(
+            self._forecast_slot_starts_utc(now_utc),
+            now_utc,
+            slot_minutes=SLOT_MINUTES,
+        )
 
     @property
     def learning_nights(self) -> int:
@@ -1921,12 +1930,12 @@ class HouseholdForecastCoordinator:
         load_kw: float,
         now_utc: datetime | None = None,
     ) -> list[dict[str, object]]:
-        """Build a fixed 192-slot forecast anchored to the current local day."""
-        local_now = dt_util.as_local(self._normalize_utc_timestamp(now_utc))
-        start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        """Build a constant forecast for today and tomorrow (local days)."""
         slots: list[dict[str, object]] = []
-        for index in range(FORECAST_SLOT_COUNT):
-            slot_start = start_local + timedelta(minutes=SLOT_MINUTES * index)
+        for slot_start_utc in self._forecast_slot_starts_utc(
+            self._normalize_utc_timestamp(now_utc)
+        ):
+            slot_start = dt_util.as_local(slot_start_utc)
             slots.append(
                 {
                     "from": slot_start.strftime("%Y-%m-%dT%H:%M"),
@@ -1939,13 +1948,16 @@ class HouseholdForecastCoordinator:
         return slots
 
     def _forecast_slot_starts_utc(self, now_utc: datetime) -> list[datetime]:
-        """Return the UTC start time for each slot in the current day anchor."""
-        local_now = dt_util.as_local(self._normalize_utc_timestamp(now_utc))
-        start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        return [
-            dt_util.as_utc(start_local + timedelta(minutes=SLOT_MINUTES * index))
-            for index in range(FORECAST_SLOT_COUNT)
-        ]
+        """Return the UTC start of each slot of today and tomorrow (local days).
+
+        There are 188, 192 or 196 slots, depending on DST changes.
+        """
+        return local_day_slot_starts_utc(
+            self._normalize_utc_timestamp(now_utc),
+            dt_util.get_default_time_zone(),
+            days=FORECAST_HOURS // 24,
+            slot_minutes=SLOT_MINUTES,
+        )
 
     def _parse_slot_row(self, row: Any) -> _HistoricalSlotRow:
         """Convert one slot_rows record into a historical row.
@@ -2546,12 +2558,10 @@ class HouseholdForecastCoordinator:
                     min(RESIDUAL_MAX_CORRECTION_KW, trend_delta),
                 )
 
-        local_now = dt_util.as_local(now_utc)
-        start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         forecast_slots: list[dict[str, object]] = []
 
-        for index, slot_start_utc in enumerate(forecast_slot_starts_utc):
-            slot_start_local = start_local + timedelta(minutes=SLOT_MINUTES * index)
+        for slot_start_utc in forecast_slot_starts_utc:
+            slot_start_local = dt_util.as_local(slot_start_utc)
             base_load_kw = baseline_for(
                 self._slot_day_type(slot_start_utc), self._slot_index(slot_start_utc)
             )
@@ -2850,7 +2860,12 @@ class HouseholdForecastCoordinator:
         """Store the current shell forecast in the forecast history table."""
         db = self._ensure_db()
         forecast_rows: list[tuple[str, str, float, float, float, float]] = []
-        for forecast_slot in self._forecast_slots:
+        # The slots were built from this grid; a local "from" string alone is
+        # ambiguous in the hour repeated when the clocks go back.
+        slot_starts_utc = self._forecast_slot_starts_utc(generated_at_utc)
+        if len(slot_starts_utc) != len(self._forecast_slots):
+            slot_starts_utc = []
+        for index, forecast_slot in enumerate(self._forecast_slots):
             slot_from_text = str(forecast_slot.get("from", ""))
             slot_load = float(
                 forecast_slot.get("household_only", self.load_forecast_kw)
@@ -2862,12 +2877,15 @@ class HouseholdForecastCoordinator:
                     "total", slot_load + water_heater_kw + central_heating_kw
                 )
             )
-            slot_from_local = datetime.fromisoformat(slot_from_text)
-            if slot_from_local.tzinfo is None:
-                slot_from_local = slot_from_local.replace(
-                    tzinfo=dt_util.now().tzinfo or UTC
-                )
-            slot_start_utc = slot_from_local.astimezone(UTC)
+            if slot_starts_utc:
+                slot_start_utc = slot_starts_utc[index]
+            else:
+                slot_from_local = datetime.fromisoformat(slot_from_text)
+                if slot_from_local.tzinfo is None:
+                    slot_from_local = slot_from_local.replace(
+                        tzinfo=dt_util.get_default_time_zone()
+                    )
+                slot_start_utc = slot_from_local.astimezone(UTC)
             forecast_rows.append(
                 (
                     self._format_utc_timestamp(generated_at_utc),

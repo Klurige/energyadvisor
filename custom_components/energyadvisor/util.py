@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta, tzinfo
 import threading
 from typing import Any
 
@@ -149,3 +150,35 @@ def on_event_loop[T](
         return run_callback_threadsafe(hass.loop, data_func).result()
 
     return snapshot
+
+
+def local_day_slot_starts_utc(
+    now: datetime, tz: tzinfo, *, days: int = 2, slot_minutes: int = 15
+) -> list[datetime]:
+    """Return UTC slot starts from local midnight today to local midnight + days.
+
+    Slots step in UTC, so a day has 92, 96 or 100 slots around DST changes.
+    Stepping in local wall-clock time instead repeats an hour of slots when the
+    clocks go forward and skips one when they go back.
+    """
+    today = now.astimezone(tz).date()
+    start = datetime.combine(today, time(0), tzinfo=tz).astimezone(UTC)
+    end = datetime.combine(today + timedelta(days=days), time(0), tzinfo=tz)
+    end_utc = end.astimezone(UTC)
+    step = timedelta(minutes=slot_minutes)
+    starts = []
+    moment = start
+    while moment < end_utc:
+        starts.append(moment)
+        moment += step
+    return starts
+
+
+def slot_index_at(
+    starts: Sequence[datetime], now: datetime, *, slot_minutes: int = 15
+) -> int | None:
+    """Return the index of the slot in starts that contains now, if any."""
+    index = bisect_right(starts, now) - 1
+    if index < 0 or now >= starts[index] + timedelta(minutes=slot_minutes):
+        return None
+    return index

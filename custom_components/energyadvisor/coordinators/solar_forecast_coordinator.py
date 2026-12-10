@@ -79,6 +79,7 @@ from ..const import (
     CONF_POWER_ENTITY,
     DOMAIN,
 )
+from ..util import local_day_slot_starts_utc
 
 if TYPE_CHECKING:
     from ..sensor.price import PriceSensor
@@ -731,8 +732,8 @@ class SolarForecastCoordinator:
             pow                 float kW  (corrected + intra-day scaled)
             raw                 float kW  (from Open Meteo, uncorrected)
 
-        Always produces exactly 192 entries (96 per day) covering the full
-        calendar day of today (from local midnight) through the end of tomorrow.
+        Produces one entry per slot from local midnight today through the end
+        of tomorrow: 192 entries, or 188/196 when the clocks change.
         Past slots of today are included so the full 48-hour window is always
         available; callers can filter by the ``end`` timestamp if needed.
         """
@@ -758,9 +759,13 @@ class SolarForecastCoordinator:
         # ZoneInfo() lookup on every iteration.
         local_tz = self._local_tz
         now_local = now_utc.astimezone(local_tz)
-        local_midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
         today_local = now_local.date()
-        first_period_end = local_midnight.astimezone(UTC) + timedelta(minutes=15)
+        # Today and tomorrow as local days: 188, 192 or 196 slots around DST
+        # changes, on the same grid as the household forecast.
+        period_ends = [
+            start + timedelta(minutes=15)
+            for start in local_day_slot_starts_utc(now_utc, local_tz, days=2)
+        ]
 
         # Take a snapshot of mutable coordinator state so the executor thread
         # doesn't race with event-loop mutations on a subsequent _refresh call.
@@ -783,18 +788,16 @@ class SolarForecastCoordinator:
                 _solar_slot(
                     lat,
                     lon,
-                    first_period_end + timedelta(minutes=15 * i),
+                    period_end,
                     SLOT_ELEVATION_STEP,
                     SLOT_AZIMUTH_BINS,
                 )
-                for i in range(2 * SLOTS_PER_DAY)
+                for period_end in period_ends
             ]
             self._slot_cache = (today_local, slot_indices)
 
         entries: list[dict] = []
-        for i in range(2 * SLOTS_PER_DAY):  # 192 slots = today + tomorrow
-            period_end = first_period_end + timedelta(minutes=15 * i)
-            slot = slot_indices[i]
+        for period_end, slot in zip(period_ends, slot_indices, strict=True):
 
             # Find the OM forecast value closest to this period boundary
             raw_w = self._nearest_om_value_sorted(sorted_keys, om_data, period_end)

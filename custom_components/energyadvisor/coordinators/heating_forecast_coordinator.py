@@ -63,13 +63,14 @@ from ..heating_model import (
     fit_heating_model,
     smooth_temperatures,
 )
-from ..util import on_event_loop
+from ..util import local_day_slot_starts_utc, on_event_loop, slot_index_at
 
 _LOGGER = logging.getLogger(__name__)
 
 STORE_VERSION = 1
 SLOT_MINUTES = 15
 FORECAST_HOURS = 48
+# Slots on a day without a DST change; DST days have 4 fewer or more.
 FORECAST_SLOT_COUNT = int(FORECAST_HOURS * 60 / SLOT_MINUTES)
 HOUR = timedelta(hours=1)
 TRAINING_WINDOW_DAYS = 365
@@ -378,9 +379,11 @@ class HeatingForecastCoordinator:
     @property
     def current_heating_kw(self) -> float | None:
         """Return the forecast for the slot covering now."""
-        local_now = dt_util.now()
-        index = (local_now.hour * 60 + local_now.minute) // SLOT_MINUTES
-        if 0 <= index < len(self._forecast_slots):
+        now_utc = dt_util.as_utc(dt_util.now())
+        index = slot_index_at(
+            self._slot_starts_utc(now_utc), now_utc, slot_minutes=SLOT_MINUTES
+        )
+        if index is not None and index < len(self._forecast_slots):
             return float(self._forecast_slots[index]["load"])  # type: ignore[arg-type]
         return None
 
@@ -807,14 +810,21 @@ class HeatingForecastCoordinator:
 
     # -- Forecast ----------------------------------------------------------------
 
+    @staticmethod
+    def _slot_starts_utc(now_utc: datetime) -> list[datetime]:
+        """Return the UTC slot starts of today and tomorrow (local days)."""
+        return local_day_slot_starts_utc(
+            now_utc,
+            dt_util.get_default_time_zone(),
+            days=FORECAST_HOURS // 24,
+            slot_minutes=SLOT_MINUTES,
+        )
+
     def _recompute_forecast(self, now_utc: datetime) -> None:
-        """Build the 192-slot forecast from the model and weather series."""
+        """Build the forecast for today and tomorrow from the model and weather."""
         model = self.model
-        local_now = dt_util.as_local(now_utc)
-        start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         slot_starts_local = [
-            start_local + timedelta(minutes=SLOT_MINUTES * index)
-            for index in range(FORECAST_SLOT_COUNT)
+            dt_util.as_local(start) for start in self._slot_starts_utc(now_utc)
         ]
         first_slot_hour = floor_hour(slot_starts_local[0])
         last_slot_hour = floor_hour(slot_starts_local[-1])

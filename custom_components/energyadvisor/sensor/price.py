@@ -49,6 +49,23 @@ from ..util import build_levels_payload_from_rates, level_to_compact
 _LOGGER = logging.getLogger(__name__)
 
 
+def rate_at(rates: list[dict], now: datetime.datetime) -> dict | None:
+    """Return the rate whose slot contains now.
+
+    Compares instants: datetimes in one zone compare by wall clock, which
+    matches two slots in the hour repeated when the clocks go back.
+    """
+    now_ts = now.timestamp()
+    return next(
+        (
+            rate
+            for rate in rates
+            if rate["start"].timestamp() <= now_ts < rate["end"].timestamp()
+        ),
+        None,
+    )
+
+
 class PriceSensor(SensorEntity):
     """Main electricity price sensor.
 
@@ -493,14 +510,7 @@ class PriceSensor(SensorEntity):
                     local_tz_str,
                 )
 
-                current_rate_details = next(
-                    (
-                        rate
-                        for rate in self._rates
-                        if rate["start"] <= now_local < rate["end"]
-                    ),
-                    None,
-                )
+                current_rate_details = rate_at(self._rates, now_local)
 
                 if current_rate_details:
                     _LOGGER.debug(

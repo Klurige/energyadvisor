@@ -81,6 +81,8 @@ if not _REAL_HA_AVAILABLE:
     sys.meta_path.insert(0, _HAMockFinder())
 
 # Now we can import the coordinator (it will get mock HA modules)
+from zoneinfo import ZoneInfo
+
 from custom_components.energyadvisor.coordinators.solar_forecast_coordinator import (
     DB_SCHEMA_VERSION,
     INTRADAY_MAX_SCALING,
@@ -98,6 +100,7 @@ from custom_components.energyadvisor.coordinators.solar_forecast_coordinator imp
     _solar_position,
     _solar_slot,
 )
+from custom_components.energyadvisor.util import local_day_slot_starts_utc
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -725,8 +728,8 @@ class TestBuildForecastFromData:
         result = coord._build_forecast_from_data({})
         assert result == []
 
-    def test_produces_192_entries(self):
-        """Should always produce exactly 192 entries (today + tomorrow)."""
+    def test_produces_one_entry_per_slot_of_today_and_tomorrow(self):
+        """One entry per slot of two local days: 192, or 188/196 on DST days."""
         coord = _make_coordinator()
         coord.correction_factors = {}
         coord.intraday_scaling = 1.0
@@ -743,7 +746,9 @@ class TestBuildForecastFromData:
             om_data[dt] = 500.0 if 6 * 4 <= i <= 20 * 4 else 0.0
 
         result = coord._build_forecast_from_data(om_data)
-        assert len(result) == 192
+        assert len(result) == len(
+            local_day_slot_starts_utc(datetime.now(UTC), ZoneInfo("Europe/Stockholm"))
+        )
 
     def test_correction_factor_applied(self):
         """Entries with a correction factor should have pow = raw × factor."""
@@ -780,7 +785,7 @@ class TestBuildForecastFromData:
                 assert entry["pow"] == 0.0
 
     def test_output_format(self):
-        """Each entry should have the required keys; always 192 entries."""
+        """Each entry should have the required keys; one per slot of two local days."""
         coord = _make_coordinator()
         coord.correction_factors = {}
         coord.intraday_scaling = 1.0
@@ -788,7 +793,9 @@ class TestBuildForecastFromData:
         dt = datetime(2024, 6, 21, 10, 0, tzinfo=UTC)
         om_data = {dt: 2000.0}
         result = coord._build_forecast_from_data(om_data)
-        assert len(result) == 192
+        assert len(result) == len(
+            local_day_slot_starts_utc(datetime.now(UTC), ZoneInfo("Europe/Stockholm"))
+        )
         for entry in result:
             assert "end" in entry
             assert "pow" in entry
