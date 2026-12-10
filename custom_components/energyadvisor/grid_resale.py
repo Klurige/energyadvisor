@@ -7,7 +7,9 @@ import json
 import math
 import os
 import sqlite3
-from contextlib import closing
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -105,24 +107,51 @@ def year_segments(start: datetime, end: datetime):
         start = stop
 
 
+# Held for every ledger connection and, while a Home Assistant backup runs,
+# by the backup hooks. Ledgers open a WAL connection per operation, so their
+# -wal/-shm side files appear and vanish; a backup that lists them and then
+# finds them gone fails. With the gate held no connection is open, all data
+# is in the main file and the side files are absent for the whole backup.
+_BACKUP_GATE = threading.Lock()
+
+
+def pause_for_backup(timeout: float = 300) -> bool:
+    """Block until no ledger connection is open, then keep new ones waiting."""
+    return _BACKUP_GATE.acquire(timeout=timeout)
+
+
+def resume_after_backup() -> None:
+    """Let ledger operations continue; harmless when not paused."""
+    try:
+        _BACKUP_GATE.release()
+    except RuntimeError:
+        pass
+
+
 class ResaleLedger:
     """Keep source evidence and reproducible yearly allowances outside recorder."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA synchronous=FULL")
-        return conn
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection that is closed before a backup may start."""
+        with _BACKUP_GATE:
+            conn = sqlite3.connect(self.path, timeout=30)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA synchronous=FULL")
+                yield conn
+            finally:
+                conn.close()
 
     def initialize(self) -> None:
         """Create a ledger, never deleting records on reload or schema changes."""
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.touch(mode=0o600, exist_ok=True)
-        with closing(self._connect()) as conn, conn:
+        with self._session() as conn, conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2):
                 raise ValueError(f"Unsupported grid resale database version: {version}")
@@ -195,7 +224,7 @@ class ResaleLedger:
     def configuration(self, options: dict) -> int:
         """Retain the source mapping and polarity used for each observation."""
         payload = json.dumps(options, sort_keys=True)
-        with closing(self._connect()) as conn, conn:
+        with self._session() as conn, conn:
             conn.execute(
                 "INSERT OR IGNORE INTO configurations "
                 "(created_utc, options_json, rule_version) VALUES (?, ?, ?)",
@@ -207,7 +236,7 @@ class ResaleLedger:
 
     def note_gap(self, start: datetime, end: datetime, configuration_id: int) -> None:
         """Retain downtime evidence without preventing a later historical fill."""
-        with closing(self._connect()) as conn, conn:
+        with self._session() as conn, conn:
             conn.execute(
                 "INSERT OR IGNORE INTO samples "
                 "(timestamp_utc, source, configuration_id, evidence_json) VALUES (?, ?, ?, ?)",
@@ -234,7 +263,7 @@ class ResaleLedger:
         Historical inserts replay affected years, including already-recorded
         exports. Export is processed before charging in the same interval.
         """
-        with closing(self._connect()) as conn, conn:
+        with self._session() as conn, conn:
             inserted, replay_years = self._record(
                 conn, start, end, values, evidence, configuration_id, source, quality
             )
@@ -248,7 +277,7 @@ class ResaleLedger:
         """Commit a historical chunk and replay each affected year only once."""
         inserted = skipped = 0
         replay_years: set[int] = set()
-        with closing(self._connect()) as conn, conn:
+        with self._session() as conn, conn:
             for start, end, values, evidence, quality in rows:
                 added, affected = self._record(
                     conn,
@@ -432,7 +461,7 @@ class ResaleLedger:
     def summary(self, now: datetime) -> dict:
         """Read the selected tax year without carrying a prior year's allowance."""
         year = now.astimezone(STOCKHOLM).year
-        with closing(self._connect()) as conn:
+        with self._session() as conn:
             row = conn.execute(
                 "SELECT * FROM year_totals WHERE tax_year=?", (year,)
             ).fetchone()
@@ -467,14 +496,14 @@ class ResaleLedger:
             }
 
     def latest_end(self) -> datetime | None:
-        with closing(self._connect()) as conn:
+        with self._session() as conn:
             value = conn.execute("SELECT MAX(end_utc) FROM intervals").fetchone()[0]
         return datetime.fromisoformat(value) if value else None
 
     def log_import(
         self, start: datetime, end: datetime, source: str, inserted: int, skipped: int
     ) -> None:
-        with closing(self._connect()) as conn, conn:
+        with self._session() as conn, conn:
             conn.execute(
                 "INSERT INTO imports (created_utc, start_utc, end_utc, source, inserted, skipped) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -501,7 +530,7 @@ class ResaleLedger:
             "imports",
         )
         try:
-            with closing(self._connect()) as conn, open(
+            with self._session() as conn, open(
                 path,
                 "x",
                 encoding="utf-8-sig",

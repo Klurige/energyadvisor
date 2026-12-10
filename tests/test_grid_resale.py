@@ -952,3 +952,37 @@ async def test_export_download_requires_authentication(
     response = await client.get(url)
     assert response.status == 200
     assert "intervals,2025" in await response.text()
+
+
+async def test_backup_hooks_pause_ledger_with_no_wal_side_files(hass, ledger):
+    """A backup must never list -wal/-shm files that vanish before archiving."""
+    import threading
+
+    from custom_components.energyadvisor import backup
+
+    forecast_path = ledger.path.parent / "forecast.db"
+    forecast = sqlite3.connect(forecast_path, check_same_thread=False)
+    forecast.execute("PRAGMA journal_mode=WAL")
+    forecast.execute("CREATE TABLE t (x)")
+    forecast.execute("INSERT INTO t VALUES (1)")
+    forecast.commit()
+    hass.data.setdefault(DOMAIN, {})["entry"] = SimpleNamespace(
+        solar_coordinator=SimpleNamespace(_db=forecast), household_coordinator=None
+    )
+
+    await backup.async_pre_backup(hass)
+    try:
+        assert not list(ledger.path.parent.glob("ledger.sqlite3-*"))
+        assert (ledger.path.parent / "forecast.db-wal").stat().st_size == 0
+        writer = threading.Thread(target=add, args=(ledger, 0, values(imported=1.0)))
+        writer.start()
+        writer.join(0.2)
+        assert writer.is_alive()
+    finally:
+        await backup.async_post_backup(hass)
+    writer.join(5)
+    assert not writer.is_alive()
+    assert ledger.latest_end() == BASE + HOUR
+    await backup.async_post_backup(hass)  # a stray resume is harmless
+    forecast.close()
+    hass.data[DOMAIN].pop("entry")
