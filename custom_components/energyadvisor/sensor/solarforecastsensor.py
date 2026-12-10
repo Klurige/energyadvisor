@@ -17,6 +17,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.event import async_track_utc_time_change
 
 from ..const import (
     ATTR_DATA_SINCE,
@@ -83,6 +84,17 @@ class SolarForecastSensor(SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         self._coordinator.register_update_callback(self._handle_coordinator_update)
+        # The coordinator only notifies when the forecast changes, but the
+        # current slot moves every quarter hour regardless.
+        self.async_on_remove(
+            async_track_utc_time_change(
+                self.hass, self._handle_slot_change, minute=(0, 15, 30, 45), second=1
+            )
+        )
+        self._handle_coordinator_update()
+
+    @callback
+    def _handle_slot_change(self, _now: datetime) -> None:
         self._handle_coordinator_update()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -112,7 +124,7 @@ class SolarForecastSensor(SensorEntity):
 
         today_kwh = 0.0
         tomorrow_kwh = 0.0
-        current_pow_kw: float = 0.0
+        current_pow_kw: float | None = None
 
         for entry in forecasts:
             try:
@@ -127,12 +139,12 @@ class SolarForecastSensor(SensorEntity):
                 elif period_date > today_local:
                     tomorrow_kwh += kwh
                 # Current slot: the first slot whose end time is after now
-                if current_pow_kw == 0.0 and period_end > now_local:
+                if current_pow_kw is None and period_end > now_local:
                     current_pow_kw = pow_kw
             except (ValueError, KeyError):
                 continue
 
-        self._cached_native_value = round(current_pow_kw, 3)
+        self._cached_native_value = round(current_pow_kw or 0.0, 3)
         self._cached_attrs = {
             ATTR_FORECASTS: forecasts,
             ATTR_ENERGY_TODAY_KWH: round(today_kwh, 2),
