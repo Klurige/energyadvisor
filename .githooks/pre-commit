@@ -18,4 +18,14 @@ fi
 
 black --check .
 pytest --maxfail=1 --disable-warnings -q
+
+# Get the latest release tags, so the version is bumped from the newest one.
+branch="$(git branch --show-current)"
+remote="$(git config "branch.$branch.remote" || git remote | head -n 1 || true)"
+if [ -n "$remote" ]; then
+  if ! git fetch --quiet --tags "$remote"; then
+    echo "pre-commit: could not fetch tags from $remote; using the tags already here." >&2
+  fi
+fi
+
 python3 scripts/bump_version.py
