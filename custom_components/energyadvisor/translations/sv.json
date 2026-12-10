@@ -141,12 +141,16 @@
         "data": {
           "power_meter_consumption": "Hushållets energimätare (kumulativ kWh)",
           "outdoor_temperature_entity": "Utomhustemperatursensor",
+          "water_heater_active_entity": "Sensor för aktiv varmvattenberedare",
+          "central_heating_active_entity": "Sensor för aktiv centralvärme",
           "weather_entity": "Väderentitet",
           "wind_speed_entity": "Vindhastighetssensor"
         },
         "data_description": {
           "power_meter_consumption": "Kumulativ energimätare för hela huset.",
           "outdoor_temperature_entity": "Utomhustemperatursensor med långtidsstatistik, används för att lära in värmekurvan.",
+          "water_heater_active_entity": "Binär sensor som är på när varmvattenberedaren värmer. Används för att sortera bort nätter som inte är lugna från inlärningen av lastprognosen.",
+          "central_heating_active_entity": "Binär sensor som är på när centralvärmen är igång. Används för att sortera bort nätter som inte är lugna från inlärningen av lastprognosen.",
           "weather_entity": "Väderentitet vars timprognos styr värmeprognosen. Aktuell temperatur och vind sparas också för att kalibrera prognosen mot de lokala sensorerna.",
           "wind_speed_entity": "Lokal vindhastighetssensor med långtidsstatistik. Vind ökar värmeförlusterna; utan den sparas väderentitetens vind och lärs in över tid."
         }
@@ -211,10 +215,6 @@
     }
   },
   "options": {
-    "error": {
-      "performance_settings_invalid": "Kontrollera SoC-gränser, fasmarginal, tidsfönster och jämförelsens storlek (högst 1000 steg).",
-      "performance_weights_invalid": "Minst en poängvikt måste vara positiv."
-    },
     "step": {
       "init": {
         "title": "Energy Advisor-inställningar",
@@ -415,6 +415,8 @@
           "battery_capacity_kwh": "Batterikapacitet",
           "battery_max_charge_power_w": "Batteriets maximala laddningseffekt",
           "battery_max_discharge_power_w": "Batteriets maximala urladdningseffekt",
+          "battery_degradation_cost": "Batteriets slitagekostnad",
+          "battery_sell_margin": "Minsta försäljningsmarginal",
           "battery_soc_entity": "Sensor för batteriets laddningsnivå",
           "battery_charge_power_entity": "Sensor för batteriets laddnings-/urladdningseffekt"
         },
@@ -422,6 +424,8 @@
           "battery_capacity_kwh": "Användbar batterikapacitet. Ange tillsammans med maximal laddningseffekt för att ersätta standardantagandena.",
           "battery_max_charge_power_w": "Batteriets maximala laddningseffekt. Ange tillsammans med batterikapaciteten.",
           "battery_max_discharge_power_w": "Batteriets maximala urladdningseffekt. Lämnas tomt används laddningseffekten som standardvärde.",
+          "battery_degradation_cost": "Slitagekostnad per kWh som batteriet levererar, i samma enhet som prissensorns kostnad (avgifter, skatter och moms inräknade), inte det rena spotpriset. Planeraren använder bara batteriet när prisskillnaden också täcker denna kostnad och förlusterna tur och retur. Lämna tomt för 0.",
+          "battery_sell_margin": "Minsta vinst en försäljning måste ge per exporterad kWh jämfört med att behålla energin, i samma enhet som prissensorns kostnad. Lämna tomt för 0,5.",
           "battery_soc_entity": "Sensor som rapporterar batteriets aktuella laddningsnivå i procent.",
           "battery_charge_power_entity": "Batterieffekt med tecken: positiv vid laddning, negativ vid urladdning. Använd originalsensorn, inte separata mallar för laddning eller urladdning. Delas med bokföringen av återexport."
         }
@@ -464,12 +468,16 @@
         "data": {
           "power_meter_consumption": "Hushållets energimätare (kumulativ kWh)",
           "outdoor_temperature_entity": "Utomhustemperatursensor",
+          "water_heater_active_entity": "Sensor för aktiv varmvattenberedare",
+          "central_heating_active_entity": "Sensor för aktiv centralvärme",
           "weather_entity": "Väderentitet",
           "wind_speed_entity": "Vindhastighetssensor"
         },
         "data_description": {
           "power_meter_consumption": "Kumulativ energimätare för hela huset.",
           "outdoor_temperature_entity": "Utomhustemperatursensor med långtidsstatistik, används för att lära in värmekurvan.",
+          "water_heater_active_entity": "Binär sensor som är på när varmvattenberedaren värmer. Används för att sortera bort nätter som inte är lugna från inlärningen av lastprognosen.",
+          "central_heating_active_entity": "Binär sensor som är på när centralvärmen är igång. Används för att sortera bort nätter som inte är lugna från inlärningen av lastprognosen.",
           "weather_entity": "Väderentitet vars timprognos styr värmeprognosen. Aktuell temperatur och vind sparas också för att kalibrera prognosen mot de lokala sensorerna.",
           "wind_speed_entity": "Lokal vindhastighetssensor med långtidsstatistik. Vind ökar värmeförlusterna; utan den sparas väderentitetens vind och lärs in över tid."
         }
@@ -523,31 +531,41 @@
           "dehumidifier_power_w": "Ungefärlig full effekt för avfuktaren i watt."
         }
       }
-    }
-  },
-  "issues": {
-    "grid_resale_shared_sources": {
-      "title": "Kontrollera delade sensorer för återexport",
-      "description": "Skatteunderlaget är alltid aktiverat, men kan inte tillgodoräkna energi förrän fyra olika delade effektsensorer har konfigurerats och eventuella tidigare sensorkonflikter har granskats. Befintlig bokföring finns kvar. Kontrollera import/export under Elnätsmätning, verklig soleffekt utan batteriurladdning under Solprognos och batterieffekt med tecken under Batterihårdvara. Batterieffekten ska vara positiv vid laddning och negativ vid urladdning. Välj Klar för att spara."
-    }
-  },
-  "services": {
-    "evaluate": {
-      "name": "Utvärdera prestanda",
-      "description": "Utvärdera en avslutad lokal kalenderdag utan att ändra planer eller utrustning."
+    },
+    "error": {
+      "performance_settings_invalid": "Kontrollera SoC-gränser, fasmarginal, tidsfönster och jämförelsens storlek (högst 1000 steg).",
+      "performance_weights_invalid": "Minst en poängvikt måste vara positiv."
     }
   },
   "entity": {
     "sensor": {
-      "performance": { "name": "Total energieffektivitet" },
-      "performance_stat_daily_savings": { "name": "Daglig besparing" },
-      "performance_stat_battery_score": { "name": "Batteripoäng" },
-      "performance_stat_price_score": { "name": "Prispoäng" },
-      "performance_stat_max_phase_current": { "name": "Högsta fasström" },
-      "performance_stat_tariff_window_peak": { "name": "Effekttopp i tariffönstret" },
-      "performance_stat_export_loss": { "name": "Exportförlust" },
-      "performance_stat_inverter_writes": { "name": "Växelriktarskrivningar" },
-      "performance_battery_round_trip_efficiency": { "name": "Batteriets verkningsgrad tur och retur (30 dagar)" },
+      "performance": {
+        "name": "Total energieffektivitet"
+      },
+      "performance_stat_daily_savings": {
+        "name": "Daglig besparing"
+      },
+      "performance_stat_battery_score": {
+        "name": "Batteripoäng"
+      },
+      "performance_stat_price_score": {
+        "name": "Prispoäng"
+      },
+      "performance_stat_max_phase_current": {
+        "name": "Högsta fasström"
+      },
+      "performance_stat_tariff_window_peak": {
+        "name": "Effekttopp i tariffönstret"
+      },
+      "performance_stat_export_loss": {
+        "name": "Exportförlust"
+      },
+      "performance_stat_inverter_writes": {
+        "name": "Växelriktarskrivningar"
+      },
+      "performance_battery_round_trip_efficiency": {
+        "name": "Batteriets verkningsgrad tur och retur (30 dagar)"
+      },
       "grid_resale": {
         "name": "Återexporterad nätenergi"
       },
@@ -593,17 +611,8 @@
       "battery_floor": {
         "name": "Batterigolv"
       },
-      "battery_floor_pct": {
-        "name": "Batterigolv Procent"
-      },
       "learning_nights": {
         "name": "Inlärningsnätter"
-      },
-      "sell_safety_margin": {
-        "name": "Säljsäkerhetsmarginal"
-      },
-      "battery_soc_forecast": {
-        "name": "Batteri SoC-prognos"
       },
       "heating_forecast": {
         "name": "Värmeprognos"
@@ -613,6 +622,44 @@
       "waterheater": {
         "name": "Varmvattenberedare"
       }
+    }
+  },
+  "issues": {
+    "grid_resale_shared_sources": {
+      "title": "Kontrollera delade sensorer för återexport",
+      "description": "Skatteunderlaget är alltid aktiverat, men kan inte tillgodoräkna energi förrän fyra olika delade effektsensorer har konfigurerats och eventuella tidigare sensorkonflikter har granskats. Befintlig bokföring finns kvar. Kontrollera import/export under Elnätsmätning, verklig soleffekt utan batteriurladdning under Solprognos och batterieffekt med tecken under Batterihårdvara. Batterieffekten ska vara positiv vid laddning och negativ vid urladdning. Välj Klar för att spara."
+    }
+  },
+  "services": {
+    "evaluate": {
+      "name": "Utvärdera prestanda",
+      "description": "Utvärdera en avslutad lokal kalenderdag utan att ändra planer eller utrustning.",
+      "fields": {
+        "date": {
+          "name": "Datum",
+          "description": "Standard är i går. Timstatistik kan inte återskapa beslut per kvart."
+        },
+        "entry_id": {
+          "name": "Konfigurationspostens ID",
+          "description": "Krävs när flera Energy Advisor-poster är inlästa."
+        }
+      }
+    },
+    "export_grid_resale": {
+      "name": "Exportera liggaren för nätåterförsäljning",
+      "description": "Exportera alla databastabeller till en privat CSV-ögonblicksbild med en autentiserad nedladdningslänk."
+    },
+    "import_grid_resale_history": {
+      "name": "Importera historik för nätåterförsäljning",
+      "description": "Återskapa tillgänglig historik utan att ersätta befintliga intervall. Timuppskattningar måste väljas uttryckligen."
+    },
+    "get_levels": {
+      "name": "Hämta prisnivåer",
+      "description": "Hämta prisnivåerna för i dag och i morgon som en sträng, ett tecken per post."
+    },
+    "debug_select_date": {
+      "name": "Felsökning: välj prisdatum",
+      "description": "Endast i felsökningsläge. Hämta priserna för ett valt datum från elprisetjustnu.se och använd dem som dagens priser i stället för Nord Pools aktuella priser."
     }
   }
 }

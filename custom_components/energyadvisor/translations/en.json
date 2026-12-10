@@ -86,8 +86,8 @@
         }
       },
       "battery": {
-        "title": "Battery hardware",
-        "description": "Configure the battery size, power limits, and live battery sensors. Leave any field empty if not available yet.",
+        "title": "Battery",
+        "description": "Configure battery hardware. Leave any field empty if not available yet.",
         "data": {
           "battery_capacity_kwh": "Battery capacity",
           "battery_max_charge_power_w": "Battery max charge power",
@@ -137,23 +137,27 @@
       },
       "household": {
         "title": "Household load",
-        "description": "Link the main sensors used to learn the household load forecast automatically.",
+        "description": "Link sensors that are used to estimate household usage.",
         "data": {
           "power_meter_consumption": "Household energy meter (cumulative kWh)",
           "outdoor_temperature_entity": "Outdoor temperature sensor",
+          "water_heater_active_entity": "Water heater active sensor",
+          "central_heating_active_entity": "Central heating active sensor",
           "weather_entity": "Weather entity",
           "wind_speed_entity": "Wind speed sensor"
         },
         "data_description": {
           "power_meter_consumption": "Cumulative energy meter for the whole house.",
           "outdoor_temperature_entity": "Outdoor temperature sensor with long-term statistics, used to learn the heating curve.",
+          "water_heater_active_entity": "Binary sensor that is on when the water heater is actively heating. Used to filter out non-quiet nights from Load forecast learning.",
+          "central_heating_active_entity": "Binary sensor that is on when the central heating is running. Used to filter out non-quiet nights from Load forecast learning.",
           "weather_entity": "Weather entity whose hourly forecast drives the heating forecast. Its current temperature and wind are also recorded to calibrate the forecast against the local sensors.",
           "wind_speed_entity": "Local wind speed sensor with long-term statistics. Wind increases heat loss; without it, the weather entity's wind is recorded and learned over time."
         }
       },
       "household_activity": {
         "title": "Household activity filters",
-        "description": "Link sensors that are use to estimate household usage",
+        "description": "Link sensors that help estimate household usage.",
         "data": {
           "water_heater_active_entity": "Water heater active sensor",
           "central_heating_active_entity": "Central heating active sensor",
@@ -211,10 +215,6 @@
     }
   },
   "options": {
-    "error": {
-      "performance_settings_invalid": "Check SoC bounds, fuse margin, time windows and benchmark size (maximum 1000 steps).",
-      "performance_weights_invalid": "At least one score weight must be positive."
-    },
     "step": {
       "init": {
         "title": "Energy Advisor settings",
@@ -409,12 +409,14 @@
         }
       },
       "battery": {
-        "title": "Battery hardware",
-        "description": "Configure the battery size, power limits, and live battery sensors. Leave any field empty if not available yet.",
+        "title": "Battery",
+        "description": "Configure battery hardware. Leave any field empty if not available yet.",
         "data": {
           "battery_capacity_kwh": "Battery capacity",
           "battery_max_charge_power_w": "Battery max charge power",
           "battery_max_discharge_power_w": "Battery max discharge power",
+          "battery_degradation_cost": "Battery wear cost",
+          "battery_sell_margin": "Minimum sell margin",
           "battery_soc_entity": "Battery state of charge sensor",
           "battery_charge_power_entity": "Battery charge/discharge power sensor"
         },
@@ -422,6 +424,8 @@
           "battery_capacity_kwh": "Usable battery capacity. Set together with max charge power to override the default timing assumptions.",
           "battery_max_charge_power_w": "Maximum battery charge power. Set together with battery capacity.",
           "battery_max_discharge_power_w": "Maximum battery discharge power. If left empty, defaults to the configured charge power.",
+          "battery_degradation_cost": "Wear cost per kWh delivered by the battery, in the same unit as the price sensor's cost (fees, taxes and VAT included), not the raw spot price. The planner only cycles the battery when the price difference also covers this cost and the round-trip losses. Leave empty for 0.",
+          "battery_sell_margin": "Least a sale must gain per exported kWh over keeping the energy, in the same unit as the price sensor's cost. Leave empty for 0.5.",
           "battery_soc_entity": "Sensor reporting the current battery state of charge in percent.",
           "battery_charge_power_entity": "Signed battery power: positive when charging, negative when discharging. Use the original sensor, not separate charge-only or discharge-only templates. Shared with grid resale accounting."
         }
@@ -460,23 +464,27 @@
       },
       "household": {
         "title": "Household load",
-        "description": "Link the main sensors used to learn the household load forecast automatically.",
+        "description": "Link sensors that are used to estimate household usage.",
         "data": {
           "power_meter_consumption": "Household energy meter (cumulative kWh)",
           "outdoor_temperature_entity": "Outdoor temperature sensor",
+          "water_heater_active_entity": "Water heater active sensor",
+          "central_heating_active_entity": "Central heating active sensor",
           "weather_entity": "Weather entity",
           "wind_speed_entity": "Wind speed sensor"
         },
         "data_description": {
           "power_meter_consumption": "Cumulative energy meter for the whole house.",
           "outdoor_temperature_entity": "Outdoor temperature sensor with long-term statistics, used to learn the heating curve.",
+          "water_heater_active_entity": "Binary sensor that is on when the water heater is actively heating. Used to filter out non-quiet nights from Load forecast learning.",
+          "central_heating_active_entity": "Binary sensor that is on when the central heating is running. Used to filter out non-quiet nights from Load forecast learning.",
           "weather_entity": "Weather entity whose hourly forecast drives the heating forecast. Its current temperature and wind are also recorded to calibrate the forecast against the local sensors.",
           "wind_speed_entity": "Local wind speed sensor with long-term statistics. Wind increases heat loss; without it, the weather entity's wind is recorded and learned over time."
         }
       },
       "household_activity": {
         "title": "Household activity filters",
-        "description": "Link sensors that are used to estimate household usage.",
+        "description": "Link sensors that help estimate household usage.",
         "data": {
           "water_heater_active_entity": "Water heater active sensor",
           "central_heating_active_entity": "Central heating active sensor",
@@ -523,31 +531,41 @@
           "dehumidifier_power_w": "Approximate full-power draw of the dehumidifier in watts."
         }
       }
-    }
-  },
-  "issues": {
-    "grid_resale_shared_sources": {
-      "title": "Review shared grid resale inputs",
-      "description": "The tax ledger is always enabled, but cannot credit energy until four distinct shared power sensors are configured and any previous source conflicts are reviewed. The existing ledger is retained. Verify import/export under Grid metering, PV-only actual power under Solar forecast and signed battery power under Battery hardware. Battery power must be positive for charging and negative for discharging. Select Done to save."
-    }
-  },
-  "services": {
-    "evaluate": {
-      "name": "Evaluate performance",
-      "description": "Evaluate a completed local calendar day without changing plans or equipment."
+    },
+    "error": {
+      "performance_settings_invalid": "Check SoC bounds, fuse margin, time windows and benchmark size (maximum 1000 steps).",
+      "performance_weights_invalid": "At least one score weight must be positive."
     }
   },
   "entity": {
     "sensor": {
-      "performance": { "name": "Overall energy-use efficiency" },
-      "performance_stat_daily_savings": { "name": "Daily savings" },
-      "performance_stat_battery_score": { "name": "Battery score" },
-      "performance_stat_price_score": { "name": "Price score" },
-      "performance_stat_max_phase_current": { "name": "Maximum phase current" },
-      "performance_stat_tariff_window_peak": { "name": "Tariff-window peak" },
-      "performance_stat_export_loss": { "name": "Export loss" },
-      "performance_stat_inverter_writes": { "name": "Inverter writes" },
-      "performance_battery_round_trip_efficiency": { "name": "Battery round-trip efficiency (30 days)" },
+      "performance": {
+        "name": "Overall energy-use efficiency"
+      },
+      "performance_stat_daily_savings": {
+        "name": "Daily savings"
+      },
+      "performance_stat_battery_score": {
+        "name": "Battery score"
+      },
+      "performance_stat_price_score": {
+        "name": "Price score"
+      },
+      "performance_stat_max_phase_current": {
+        "name": "Maximum phase current"
+      },
+      "performance_stat_tariff_window_peak": {
+        "name": "Tariff-window peak"
+      },
+      "performance_stat_export_loss": {
+        "name": "Export loss"
+      },
+      "performance_stat_inverter_writes": {
+        "name": "Inverter writes"
+      },
+      "performance_battery_round_trip_efficiency": {
+        "name": "Battery round-trip efficiency (30 days)"
+      },
       "grid_resale": {
         "name": "Grid energy re-exported"
       },
@@ -593,17 +611,8 @@
       "battery_floor": {
         "name": "Battery Floor"
       },
-      "battery_floor_pct": {
-        "name": "Battery Floor Percent"
-      },
       "learning_nights": {
         "name": "Learning Nights"
-      },
-      "sell_safety_margin": {
-        "name": "Sell Safety Margin"
-      },
-      "battery_soc_forecast": {
-        "name": "Battery SoC Forecast"
       },
       "heating_forecast": {
         "name": "Heating forecast"
@@ -613,6 +622,44 @@
       "waterheater": {
         "name": "Water heater"
       }
+    }
+  },
+  "issues": {
+    "grid_resale_shared_sources": {
+      "title": "Review shared grid resale inputs",
+      "description": "The tax ledger is always enabled, but cannot credit energy until four distinct shared power sensors are configured and any previous source conflicts are reviewed. The existing ledger is retained. Verify import/export under Grid metering, PV-only actual power under Solar forecast and signed battery power under Battery hardware. Battery power must be positive for charging and negative for discharging. Select Done to save."
+    }
+  },
+  "services": {
+    "evaluate": {
+      "name": "Evaluate performance",
+      "description": "Evaluate or re-evaluate a completed local calendar day from Recorder. No equipment or planning changes.",
+      "fields": {
+        "date": {
+          "name": "Date",
+          "description": "Defaults to yesterday. Hourly statistics cannot reconstruct quarter-hour decisions."
+        },
+        "entry_id": {
+          "name": "Config entry ID",
+          "description": "Required when multiple Energy Advisor entries are loaded."
+        }
+      }
+    },
+    "export_grid_resale": {
+      "name": "Export grid resale ledger",
+      "description": "Export every database table to a private CSV snapshot with an authenticated download URL."
+    },
+    "import_grid_resale_history": {
+      "name": "Import grid resale history",
+      "description": "Reconstruct available history without replacing existing intervals. Hourly estimates require explicit selection."
+    },
+    "get_levels": {
+      "name": "Get price levels",
+      "description": "Get the price levels for today and tomorrow as a string, one char per entry."
+    },
+    "debug_select_date": {
+      "name": "Debug: select price date",
+      "description": "Debug mode only. Collect the prices of a chosen date from elprisetjustnu.se and use them as today's prices instead of the live Nord Pool prices."
     }
   }
 }
