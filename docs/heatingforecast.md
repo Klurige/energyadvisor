@@ -1,7 +1,8 @@
 # Heating forecast
 
 `sensor.energy_advisor_heating_forecast` forecasts the electric power used for
-space heating in 15-minute slots for today and tomorrow (192 slots). It learns
+space heating in 15-minute slots for today and tomorrow (192 slots, or 188/196
+on days the clocks change). It learns
 how the heating power depends on outdoor temperature and wind from the recorder
 long-term statistics, and applies the learned model to the weather forecast.
 
@@ -92,7 +93,7 @@ power, the forecast is zero.
 
 - **State:** Forecast heating power in `kW` for the current 15-minute slot.
 - **Attributes:**
-  - `forecasts`: 192 entries with `from` (local slot start, `YYYY-MM-DDTHH:MM`)
+  - `forecasts`: 192 entries (188 or 196 on days the clocks change) with `from` (local slot start, `YYYY-MM-DDTHH:MM`)
     and `load` (kW). Not recorded.
   - `energy_today_kwh`, `energy_tomorrow_kwh`: forecast energy per day.
   - `quality_status`: `ok`, `degraded` (no hourly weather forecast) or

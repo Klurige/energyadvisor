@@ -104,7 +104,7 @@ Unit: `kW` | Device class: `power`
 
 | Attribute | Type | Description |
 |---|---|---|
-| `forecasts` | list[dict] | 192 entries, one per 15-minute slot, from today 00:15 (first `end`) to 00:00 the day after tomorrow (last `end`); empty list when no forecast data is available |
+| `forecasts` | list[dict] | 192 entries (188 or 196 on days the clocks change), one per 15-minute slot, from today 00:15 (first `end`) to 00:00 the day after tomorrow (last `end`); empty list when no forecast data is available |
 | `energy_today_kwh` | float | Σ `pow × 0.25` over entries whose `end` date is today, rounded to 2 decimals |
 | `energy_tomorrow_kwh` | float | Σ `pow × 0.25` over entries whose `end` date is after today, rounded to 2 decimals |
 | `total_samples` | int | Number of stored readings (raw forecast W, actual solar W) used by the correction model: daytime rows with raw forecast ≥ 10 W from the last 60 days |
@@ -195,7 +195,7 @@ Separately from the long-term model, today's stored readings (rows for the curre
 
 ### Forecast assembly
 
-For each of the 192 slots (96 per day, from local midnight today) the raw forecast value is the point nearest to the slot end (within 20 minutes, otherwise 0 W). If it is at least 10 W, `pow = raw × correction_factor(bin of slot end)`, multiplied by the intraday scaling for today's future slots; below 10 W, `pow` is 0. If no forecast data can be read, the forecast is empty.
+For each of the 192 slots (96 per day, from local midnight today; 188 or 196 on days the clocks change) the raw forecast value is the point nearest to the slot end (within 20 minutes, otherwise 0 W). If it is at least 10 W, `pow = raw × correction_factor(bin of slot end)`, multiplied by the intraday scaling for today's future slots; below 10 W, `pow` is 0. If no forecast data can be read, the forecast is empty.
 
 ---
 

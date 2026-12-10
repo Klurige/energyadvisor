@@ -547,6 +547,9 @@ because its timestamp is old. Invalid or unavailable readings do not earn credit
 Capture gaps longer than 120 seconds are not integrated. Restarts are recorded
 as gaps rather than integrating through downtime. Sensor attributes show the
 selected `source_entities`, `quality_status` and `history_import_count`.
+`interval_count` and `last_recorded_utc` change with every capture, so a
+change to only those is written at most every 15 minutes and they are not
+recorded in history.
 
 The independent SQLite ledger is
 `/config/energyadvisor/grid_resale_<entry_id>.sqlite3` (relative to your HA
@@ -614,7 +617,7 @@ the displayed sensor, but that history is not the accounting database.
 - **Default Entity ID:** `sensor.energy_advisor_solar_forecast` for the first config entry.
 - **State:** Corrected power estimate in `kW` for the current 15-minute slot.
 - **Attributes:**
-  - `forecasts`: 192 entries covering today and tomorrow in 15-minute steps, each with:
+  - `forecasts`: 192 entries (188 or 196 on days the clocks change) covering today and tomorrow in 15-minute steps, each with:
     - `end`: Slot end time in local time (`YYYY-MM-DDTHH:MM`).
     - `pow`: Corrected forecast power in `kW`.
     - `raw`: Uncorrected source forecast power in `kW`.
@@ -631,7 +634,7 @@ See [docs/solarforecast.md](docs/solarforecast.md) for the full solar forecast d
 - **Default Entity ID:** `sensor.energy_advisor_load_forecast` for the first config entry.
 - **State:** Forecast load in `kW` for the current 15-minute slot.
 - **Attributes:**
-  - `forecasts`: 192 entries covering today and tomorrow in 15-minute steps, each with `from` (slot start in local time, `YYYY-MM-DDTHH:MM`) and `load` (average power in `kW`). Slots that have already started keep their published values.
+  - `forecasts`: 192 entries (188 or 196 on days the clocks change) covering today and tomorrow in 15-minute steps, each with `from` (slot start in local time, `YYYY-MM-DDTHH:MM`) and `load` (average power in `kW`). Slots that have already started keep their published values.
   - `last_forecast_generation`: Local time of the latest quarter-hour refresh.
   - `quality_status`: `ok`, `degraded`, `stale` or `fallback`.
   - `quality_warnings`: Warning codes that explain a status other than `ok`.
@@ -711,7 +714,7 @@ See [docs/heatingforecast.md](docs/heatingforecast.md) for the model, the inputs
 | `window_start` / `window_end` | Local start and end of the planned 24-hour window. |
 | `missing_config` | Required configuration values that are missing. |
 | `plan_available` | Whether a schedule plan is available. |
-| `updated_at` | Local time when these diagnostic values were read. |
+| `updated_at` | Local time when a diagnostic value last changed; the sensor is not rewritten when nothing changed. |
 
 The schedule binary sensor itself retains only `on_slots`, the selected slots with local
 `start` and `end`, expected `cost`, and `duration` in minutes. This table is the

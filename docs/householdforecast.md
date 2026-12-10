@@ -12,7 +12,7 @@ other household appliances such as a pool pump or dehumidifier. Each value is
 the average power in kW over its 15-minute slot.
 
 **Fallback.** While there is not enough usable history, the sensor publishes a
-fixed 0.60 kW profile, so the full 192-slot `forecasts` list is always
+fixed 0.60 kW profile, so the full `forecasts` list is always
 available.
 
 Besides the forecast, the sensor exposes diagnostics for stale, sparse or
@@ -130,7 +130,7 @@ Recorder: the `forecasts` attribute is never stored by the recorder. The
 
 | Attribute | Type | Description |
 |---|---|---|
-| `forecasts` | list[dict] | 192 entries (48 h in 15-minute slots) from local midnight today to the end of tomorrow; each item contains `from`, `household_only`, `water_heater`, `central_heating` and `total` (kW), with `from` in local time without a timezone suffix. |
+| `forecasts` | list[dict] | 192 entries (188 or 196 on days the clocks change), in 15-minute slots, from local midnight today to the end of tomorrow; each item contains `from`, `household_only`, `water_heater`, `central_heating` and `total` (kW), with `from` in local time without a timezone suffix. |
 | `last_forecast_generation` | str | Local `YYYY-MM-DDTHH:MM` time of the latest quarter-hour refresh |
 | `quality_status` | str | `ok`, `degraded`, `stale` or `fallback` (see below) |
 | `quality_warnings` | list[str] | Sorted warning codes; empty when the forecast is healthy |
@@ -149,8 +149,10 @@ start.
 
 ### Forecast slots
 
-- 192 physical 15-minute slots; slot 0 starts at local midnight of the current
-  day, slot 191 at 23:45 tomorrow. The anchor moves to the new day at midnight.
+- 192 physical 15-minute slots (188 or 196 on days the clocks change): slot 0
+  starts at local midnight of the current day, the last at 23:45 tomorrow. On
+  the day the clocks go back, the repeated hour appears twice with the same
+  local `from` times. The anchor moves to the new day at midnight.
 - Slots before the current one are frozen: refreshes within the same day keep
   their published component values and only rewrite the current and future
   slots.
@@ -214,11 +216,10 @@ schema version 2).
 
 | Table | Content | Retention |
 |---|---|---|
-| `raw_samples` | Numeric samples per config key | 21 days |
+| `raw_samples` | Numeric samples per config key, written in one transaction at most a minute after capture | 21 days |
 | `raw_events` | Active-sensor states per config key | 21 days |
-| `interval_energy` | Meter energy per interval between two samples | 21 days |
 | `slot_rows` | Closed 15-minute slots: net energy, `load_kw`, sample count, quality score, `features_json` | 180 days |
-| `forecast_runs` | Every published 192-slot forecast | 14 days |
+| `forecast_runs` | Every published forecast | 14 days |
 | `meta` | Checkpoints (`last_finalized_slot_utc`, `last_generation_utc`, `last_raw_prune_utc`), `meter_entity_id`, `quality_warning_state` | - |
 
 `features_json` of a slot also stores the gross and subtracted appliance
