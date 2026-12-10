@@ -4,8 +4,10 @@ import asyncio
 import csv
 from datetime import UTC, datetime, timedelta
 import json
+import os
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -346,6 +348,26 @@ def test_invalid_readings_and_downtime_never_create_energy(ledger):
     for bad in (float("nan"), float("inf"), -1):
         with pytest.raises(ValueError):
             add(ledger, 4, values(imported=bad))
+
+
+def test_export_deletes_only_its_own_exports_older_than_a_day(ledger, tmp_path):
+    from custom_components.energyadvisor.grid_resale import EXPORT_RETENTION_SECONDS
+
+    directory = tmp_path / "exports"
+    old = ledger.export_csv(directory)
+    recent = ledger.export_csv(directory)
+    unrelated = directory / "notes.csv"
+    unrelated.write_text("keep")
+    stale = time.time() - EXPORT_RETENTION_SECONDS - 60
+    for path in (old, unrelated):
+        os.utime(path, (stale, stale))
+
+    new = ledger.export_csv(directory)
+
+    assert not old.exists()
+    assert recent.exists()
+    assert new.exists()
+    assert unrelated.exists()
 
 
 def test_complete_csv_has_source_evidence_settings_imports_and_years(ledger, tmp_path):

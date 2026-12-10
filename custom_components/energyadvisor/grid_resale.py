@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -21,6 +22,7 @@ from .const import (
     CONF_GRID_EXPORT_ENTITY,
     CONF_GRID_IMPORT_ENTITY,
     CONF_POWER_ENTITY,
+    LOGGER,
 )
 
 STOCKHOLM = ZoneInfo("Europe/Stockholm")
@@ -39,6 +41,9 @@ _LEGACY_POWER_KEYS = {
     "solar": "resale_solar_power_entity",
 }
 MAX_CAPTURE_GAP = 120
+# Exports are named by a random hex id; the download view accepts only these.
+EXPORT_NAME = re.compile(r"[a-f0-9]{32}\.csv")
+EXPORT_RETENTION_SECONDS = 24 * 3600
 
 
 def migrate_resale_options(options: dict) -> tuple[dict, bool]:
@@ -174,6 +179,25 @@ class BackupGate:
 
 
 BACKUP_GATE = BackupGate()
+
+
+def prune_exports(directory: Path, now: float | None = None) -> None:
+    """Delete exports older than EXPORT_RETENTION_SECONDS.
+
+    Each export is a full copy of the tax records, so it is kept only long
+    enough to be downloaded.
+    """
+    cutoff = (time.time() if now is None else now) - EXPORT_RETENTION_SECONDS
+    for path in directory.iterdir():
+        if EXPORT_NAME.fullmatch(path.name) is None:
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            LOGGER.warning("Could not delete old grid resale export %s: %s", path, err)
 
 
 class ResaleLedger:
@@ -597,6 +621,7 @@ class ResaleLedger:
     def export_csv(self, directory: Path) -> Path:
         """Export every table from one read transaction to a private CSV file."""
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        prune_exports(directory)
         path = directory / f"{uuid4().hex}.csv"
         tables = (
             "configurations",

@@ -1,11 +1,12 @@
 """Authenticated access to explicitly generated CSV snapshots."""
 
 from pathlib import Path
-import re
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
+
+from .grid_resale import EXPORT_NAME
 
 
 class GridResaleExportView(HomeAssistantView):
@@ -19,7 +20,7 @@ class GridResaleExportView(HomeAssistantView):
         self.hass = hass
 
     async def get(self, request: web.Request, filename: str) -> web.StreamResponse:
-        if re.fullmatch(r"[a-f0-9]{32}\.csv", filename) is None:
+        if EXPORT_NAME.fullmatch(filename) is None:
             raise web.HTTPNotFound()
         path = Path(self.hass.config.path("energyadvisor", "exports", filename))
         if not await self.hass.async_add_executor_job(path.is_file):
