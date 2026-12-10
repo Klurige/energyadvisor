@@ -558,3 +558,20 @@ async def test_stop_during_fetch_prevents_rescheduling(coordinator):
         await coordinator._trigger_and_reschedule_nordpool()
 
     mock_call_later.assert_not_called()
+
+
+async def test_failing_sensor_callback_does_not_stop_polling(
+    coordinator, mock_callback
+):
+    """An error while publishing must still schedule the next fetch."""
+    coordinator._is_running = True
+    coordinator._data_for_current_hass_date = ["today"]
+    coordinator._date_of_current_data = _TODAY
+    mock_callback.side_effect = RuntimeError("Attribute hass is None")
+
+    _, mock_call_later, _ = await _run_cycle(
+        coordinator, datetime.datetime(2025, 8, 10, 10, 0)
+    )
+
+    mock_callback.assert_awaited_once()
+    mock_call_later.assert_called_once()

@@ -667,7 +667,8 @@ class PriceSensor(SensorEntity):
             self._cost = 0.0
             self._spot_price = 0.0
             self._state = round(self._cost, 5)
-            self.async_write_ha_state()
+            if self.hass is not None:
+                self.async_write_ha_state()
             return
 
         self._update_sensor_state_from_current_rate()

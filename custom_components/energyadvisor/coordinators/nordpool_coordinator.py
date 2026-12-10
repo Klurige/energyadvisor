@@ -358,8 +358,13 @@ class NordpoolDataCoordinator:
                     f"Nordpool call for {target_fetch_date} (Op: {current_operation_type}) failed with status: {call_status}."
                 )
 
-        # 3. Send data to sensor (always attempts to send current valid state)
-        await self._send_updated_data_to_sensor(current_hass_date)
+        # 3. Send data to sensor (always attempts to send current valid state).
+        # A failing sensor must not stop the polling: the next run is only
+        # scheduled below.
+        try:
+            await self._send_updated_data_to_sensor(current_hass_date)
+        except Exception:
+            _LOGGER.exception("Publishing Nord Pool prices to the sensor failed")
 
         # 4. Rescheduling Logic
         next_delay_seconds: float

@@ -635,3 +635,21 @@ async def test_async_update_data_with_malformed_data(sensor_instance):
         assert sensor_instance.state == 0.0
         # Ensure async_write_ha_state was called
         sensor_instance.async_write_ha_state.assert_called()
+
+
+async def test_malformed_data_before_the_entity_is_added_does_not_raise(
+    mock_hass, mock_config_entry, mock_device_info
+):
+    """The coordinator may publish before the entity has hass; that must not raise."""
+    sensor = PriceSensor(mock_hass, mock_config_entry, mock_device_info)
+    sensor.hass = None
+    sensor.async_write_ha_state = MagicMock(
+        side_effect=RuntimeError("Attribute hass is None")
+    )
+
+    await sensor.async_update_data(
+        {"currency": "EUR", "raw": [{"start": "bad-time", "end": None, "price": 1}]}
+    )
+
+    assert sensor._level == "Error Processing Data"
+    sensor.async_write_ha_state.assert_not_called()
