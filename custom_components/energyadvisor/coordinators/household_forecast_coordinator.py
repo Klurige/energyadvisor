@@ -316,6 +316,9 @@ class HouseholdForecastCoordinator:
 
         self._db: sqlite3.Connection | None = None
         self._db_write_lock = asyncio.Lock()
+        # True while a history rebuild runs as one transaction, so helpers
+        # that normally commit their own writes leave the commit to it.
+        self._rebuilding = False
         self._capture_targets: dict[str, _CaptureTarget] = {}
         self._latest_numeric_samples: dict[str, _LatestNumericSample] = {}
         self._latest_event_samples: dict[str, _LatestEventSample] = {}
@@ -594,7 +597,11 @@ class HouseholdForecastCoordinator:
             if tasks:
                 await asyncio.wait(tasks)
                 for task in tasks:
-                    task.result()
+                    if not task.cancelled() and task.exception() is not None:
+                        _LOGGER.error(
+                            "Household forecast task failed before shutdown",
+                            exc_info=task.exception(),
+                        )
         finally:
             self._initial_rebuild_task = None
             if self._db is not None:
@@ -686,7 +693,8 @@ class HouseholdForecastCoordinator:
                 ),
             ),
         )
-        db.commit()
+        if not self._rebuilding:
+            db.commit()
 
     def _record_quality_warning_sync(
         self, warning_code: str, timestamp_utc: datetime | None = None
@@ -2900,14 +2908,34 @@ class HouseholdForecastCoordinator:
         )
 
     def _rebuild_history_sync(self, now_utc: datetime) -> bool:
-        """Rebuild interval energy, slot rows, and forecast history."""
+        """Rebuild interval energy, slot rows, and forecast history atomically.
+
+        A failure rolls back every write of the rebuild. Otherwise the next
+        commit on the shared connection, such as a raw sample upsert, would
+        save a half-done rebuild, and the finalized-slot marker would skip it.
+        """
+        db = self._ensure_db()
+        previous_markers = (self._last_finalized_slot_utc, self._last_generation_utc)
+        self._rebuilding = True
+        try:
+            updated = self._rebuild_history_writes_sync(now_utc)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            self._last_finalized_slot_utc, self._last_generation_utc = previous_markers
+            raise
+        finally:
+            self._rebuilding = False
+        self._history_rebuilt_in_full = True
+        return updated
+
+    def _rebuild_history_writes_sync(self, now_utc: datetime) -> bool:
+        """Write a rebuild without committing; see _rebuild_history_sync."""
         since_utc = self._incremental_rebuild_start_utc()
         samples = self._load_meter_samples_sync(since_utc)
         interval_rows = self._build_interval_energy_rows(samples)
         appliance_rows = self._build_appliance_subtraction_rows_sync(since_utc)
 
-        db = self._ensure_db()
-        updated = False
         if interval_rows:
             self._persist_interval_energy_rows_sync(interval_rows)
             latest_closed_slot_utc = self._floor_to_slot_start_utc(now_utc) - timedelta(
@@ -2971,19 +2999,13 @@ class HouseholdForecastCoordinator:
                         "last_finalized_slot_utc",
                         latest_closed_slot_utc,
                     )
-                    updated = True
 
         forecast_slots, summary = self._build_forecast_slots_from_history_sync(now_utc)
         self._cache_forecast_slots(forecast_slots, summary)
         self._persist_forecast_runs_sync(now_utc)
         self._last_generation_utc = now_utc
         self._set_meta_timestamp_sync("last_generation_utc", now_utc)
-        updated = True
-
-        if updated:
-            db.commit()
-        self._history_rebuilt_in_full = True
-        return updated
+        return True
 
     async def _async_finalize_history(self, now_utc: datetime | None = None) -> bool:
         """Rebuild the interval, slot, and forecast history for the meter."""
@@ -2996,7 +3018,13 @@ class HouseholdForecastCoordinator:
 
     async def _async_refresh_forecast(self, now_utc: datetime | None = None) -> None:
         """Refresh the learned forecast and notify listeners when it changes."""
-        if await self._async_finalize_history(now_utc):
+        try:
+            updated = await self._async_finalize_history(now_utc)
+        except Exception:
+            # The rebuild rolled back; the next quarter hour tries again.
+            _LOGGER.exception("Household forecast history rebuild failed")
+            return
+        if updated:
             if self._last_generation_utc is not None:
                 self._last_forecast_generation = dt_util.as_local(
                     self._last_generation_utc

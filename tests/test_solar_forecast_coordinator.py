@@ -1,5 +1,6 @@
 """Tests for the solar forecast coordinator."""
 
+import asyncio
 from collections import deque
 from datetime import UTC, date, datetime, timedelta
 import sqlite3
@@ -1409,3 +1410,43 @@ def test_intraday_scaling_uses_home_assistant_local_date():
     # The host clock is UTC (still 2024-06-20); HA's local date is 06-21.
     with patch.object(_SFC, "datetime", _FrozenDatetime):
         assert coord._compute_intraday_scaling_sync() == pytest.approx(2.0)
+
+
+class TestShutdownDuringRefresh:
+
+    @pytest.mark.asyncio
+    async def test_shutdown_waits_for_a_running_refresh_then_closes(self, tmp_path):
+        """Closing the shared connection under a running refresh broke its cursor."""
+        coord = _make_disk_coordinator(tmp_path)
+        coord.hass.states.get = lambda eid: None
+        coord._ensure_db()
+        release = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def executor(func, *args):
+            if func == coord._compute_correction_factors_sync:
+                entered.set()
+                await release.wait()
+            return func(*args)
+
+        coord.hass.async_add_executor_job = executor
+        coord.hass.async_create_task = asyncio.get_running_loop().create_task
+        coord._spawn(coord._refresh())
+        await entered.wait()
+
+        shutdown = asyncio.create_task(coord.async_shutdown())
+        await asyncio.sleep(0.01)
+        assert not shutdown.done()
+        assert coord._db is not None
+
+        release.set()
+        await shutdown
+        assert coord._db is None
+        assert not coord._refresh_tasks
+
+        # Nothing may reopen the database after shutdown.
+        await coord._refresh()
+        coord._spawn(coord._refresh())
+        assert coord._db is None
+        with pytest.raises(RuntimeError):
+            coord._ensure_db()

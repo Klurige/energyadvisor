@@ -312,3 +312,35 @@ def test_numeric_window_includes_only_one_anchor_sample(tmp_path: Path) -> None:
     assert [s.ts_utc for s in samples[1:3]] == [since + OFFSET, since + STEP + OFFSET]
     assert samples[-1].ts_utc == START + timedelta(hours=1) - STEP + OFFSET
     assert len(coordinator._load_numeric_samples_sync(METER)) == 12
+
+
+def test_failed_rebuild_rolls_back_and_is_not_committed_later(tmp_path: Path) -> None:
+    """A rebuild that fails after writing slot rows must leave nothing behind."""
+    first_now = START + timedelta(days=2, hours=12)
+    second_now = START + timedelta(days=2, hours=15)
+    coordinator, _ = _make_coordinator(tmp_path)
+    _seed_meter(coordinator, START, first_now)
+    coordinator._rebuild_history_sync(first_now)
+    before = _slot_rows(coordinator)
+    finalized = coordinator._last_finalized_slot_utc
+
+    _seed_meter(coordinator, first_now, second_now)
+    original = coordinator._build_forecast_slots_from_history_sync
+
+    def fail(now_utc):
+        raise ValueError("bad stored timestamp")
+
+    coordinator._build_forecast_slots_from_history_sync = fail
+    with pytest.raises(ValueError):
+        coordinator._rebuild_history_sync(second_now)
+
+    assert coordinator._last_finalized_slot_utc == finalized
+    assert not coordinator._ensure_db().in_transaction
+    # A later commit on the shared connection must not save the failed writes.
+    coordinator._ensure_db().execute("SELECT 1")
+    coordinator._ensure_db().commit()
+    _assert_same_slot_rows(_slot_rows(coordinator), before)
+
+    coordinator._build_forecast_slots_from_history_sync = original
+    coordinator._rebuild_history_sync(second_now)
+    assert coordinator._last_finalized_slot_utc > finalized

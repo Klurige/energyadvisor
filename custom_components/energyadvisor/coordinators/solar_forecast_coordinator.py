@@ -51,6 +51,7 @@ migrated into solar-position bins while v0/v1 data is cleared.
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -228,6 +229,11 @@ class SolarForecastCoordinator:
         self._levels_sensor = levels_sensor
 
         self._db: sqlite3.Connection | None = None
+        # Refreshes share one connection from executor threads; the lock keeps
+        # them, and shutdown's close, from overlapping.
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         self._listeners: list[Callable] = []
         self._update_callbacks: list[Callable] = []
 
@@ -455,6 +461,8 @@ class SolarForecastCoordinator:
 
     def _ensure_db(self) -> sqlite3.Connection:
         if self._db is None:
+            if self._stopping:
+                raise RuntimeError("Solar forecast database is closed")
             self._db = self._open_db()
         return self._db
 
@@ -995,6 +1003,12 @@ class SolarForecastCoordinator:
 
     async def _refresh(self, now_utc: datetime | None = None) -> None:
         """Recompute the correction model and rebuild the output forecast."""
+        async with self._refresh_lock:
+            if self._stopping:
+                return
+            await self._refresh_locked(now_utc)
+
+    async def _refresh_locked(self, now_utc: datetime | None) -> None:
         if now_utc is not None:
             await self._record_current_slot(now_utc)
             await self.hass.async_add_executor_job(self._purge_old_data_sync)
@@ -1029,7 +1043,17 @@ class SolarForecastCoordinator:
     @callback
     def _on_15min_tick(self, now: datetime) -> None:
         """Triggered at xx:00:30, xx:15:30, xx:30:30, xx:45:30 UTC."""
-        self.hass.async_create_task(self._refresh(now))
+        self._spawn(self._refresh(now))
+
+    def _spawn(self, coro) -> None:
+        """Run a refresh as a task that shutdown waits for."""
+        if self._stopping:
+            coro.close()
+            return
+        task = self.hass.async_create_task(coro)
+        if isinstance(task, asyncio.Task):
+            self._refresh_tasks.add(task)
+            task.add_done_callback(self._refresh_tasks.discard)
 
     @callback
     def _on_forecast_updated(self, event) -> None:
@@ -1045,7 +1069,7 @@ class SolarForecastCoordinator:
             )
             return
         self._forecast_refresh_running = True
-        self.hass.async_create_task(self._run_forecast_refresh())
+        self._spawn(self._run_forecast_refresh())
 
     async def _run_forecast_refresh(self) -> None:
         """Run a forecast refresh and clear the guard when done."""
@@ -1089,7 +1113,7 @@ class SolarForecastCoordinator:
             not self.forecast
             and self.hass.states.get(self._forecast_entity) is not None
         ):
-            self.hass.async_create_task(self._run_forecast_refresh())
+            self._spawn(self._run_forecast_refresh())
 
         # Schedule a 30-second retry to handle the case where the source entity
         # hasn't published its first state yet at registration time (e.g. when
@@ -1136,11 +1160,17 @@ class SolarForecastCoordinator:
         if self._dev_session is not None:
             await self._dev_session.close()
             self._dev_session = None
+        self._stopping = True
         for remove in self._listeners:
             remove()
         self._listeners.clear()
-        if self._db is not None:
-            await self.hass.async_add_executor_job(self._close_db_sync)
+        # Cancelling an executor await does not stop its SQLite work, so let
+        # running refreshes finish before closing the connection.
+        if self._refresh_tasks:
+            await asyncio.wait(set(self._refresh_tasks))
+        async with self._refresh_lock:
+            if self._db is not None:
+                await self.hass.async_add_executor_job(self._close_db_sync)
 
     # ── Sensor registration ───────────────────────────────────────────────────
 
