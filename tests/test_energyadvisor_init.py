@@ -499,3 +499,54 @@ async def test_entity_ids_are_renamed_once_and_user_renames_survive_setup(hass):
     renamed = registry.async_get("sensor.house_price")
     assert renamed is not None and renamed.id == created.id
     assert registry.async_get(PREFERRED_SENSOR_ENTITY_IDS["price"]) is None
+
+
+async def test_removing_an_entry_deletes_its_history_but_keeps_the_ledger(
+    hass, tmp_path
+):
+    from pathlib import Path
+
+    from custom_components.energyadvisor import async_remove_entry
+    from custom_components.energyadvisor.coordinators.heating_forecast_coordinator import (
+        HeatingForecastCoordinator,
+    )
+    from custom_components.energyadvisor.coordinators.household_forecast_coordinator import (
+        HouseholdForecastCoordinator,
+    )
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+    from custom_components.energyadvisor.coordinators.solar_forecast_coordinator import (
+        SolarForecastCoordinator,
+    )
+
+    hass.config.config_dir = str(tmp_path)
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    other = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    household = HouseholdForecastCoordinator(hass, entry)
+    performance = PerformanceCoordinator(
+        hass, entry, MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    )
+    # The paths the coordinators really use, so a renamed file is noticed.
+    owned = [
+        Path(household._db_path()),
+        Path(household._db_path() + "-wal"),
+        Path(SolarForecastCoordinator(hass, entry)._db_path()),
+        Path(household._store.path),
+        Path(HeatingForecastCoordinator(hass, entry)._store.path),
+        Path(performance._store.path),
+        Path(performance._evidence_store.path),
+        tmp_path / ".storage" / f"{DOMAIN}.water_heater_samples.{entry.entry_id}",
+    ]
+    kept = [
+        Path(HouseholdForecastCoordinator(hass, other)._db_path()),
+        Path(hass.config.path(DOMAIN, f"grid_resale_{entry.entry_id}.sqlite3")),
+    ]
+    for path in owned + kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+
+    await async_remove_entry(hass, entry)
+
+    assert [path for path in owned if path.exists()] == []
+    assert all(path.exists() for path in kept)

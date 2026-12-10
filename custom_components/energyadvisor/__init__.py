@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
@@ -328,6 +331,38 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ):
             async_remove_debug_services(hass)
     return result
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the learned history that only this entry could use.
+
+    A new entry gets a new id and never reads these files: the stores and
+    forecast databases in .storage, named with this integration's prefix and
+    the entry id. The grid resale ledger is kept: it holds tax records that
+    may still be needed.
+    """
+    removed = await hass.async_add_executor_job(
+        _remove_entry_files, hass.config.path(".storage"), entry.entry_id
+    )
+    LOGGER.debug("Removed the files of entry %s: %s", entry.entry_id, removed)
+    ledger = hass.config.path(DOMAIN, f"grid_resale_{entry.entry_id}.sqlite3")
+    if await hass.async_add_executor_job(os.path.exists, ledger):
+        LOGGER.info("Keeping the grid resale ledger of the removed entry: %s", ledger)
+
+
+def _remove_entry_files(storage_dir: str, entry_id: str) -> list[str]:
+    removed = []
+    with contextlib.suppress(FileNotFoundError), os.scandir(storage_dir) as files:
+        for file in files:
+            if (
+                file.name.startswith((DOMAIN, "solar_forecast_"))
+                and entry_id in file.name
+                and file.is_file()
+            ):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(file.path)
+                    removed.append(file.name)
+    return removed
 
 
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
