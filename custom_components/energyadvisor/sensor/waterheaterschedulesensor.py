@@ -13,11 +13,10 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 import logging
 import math
-from typing import TYPE_CHECKING
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
@@ -41,33 +40,33 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     CONF_BATHROOM_HUMIDITY_ENTITY,
     CONF_EXCLUDE_FROM_RECORDING,
+    CONF_POWER_MODEL_ON_THRESHOLD_W,
     CONF_WATER_HEATER_ACTIVE_ENTITY,
     CONF_WATER_HEATER_MAX_HOURS,
     CONF_WATER_HEATER_POWER_ENTITY,
     CONF_WATER_HEATER_POWER_W,
-    CONF_POWER_MODEL_ON_THRESHOLD_W,
     DOMAIN,
     PREFERRED_SENSOR_ENTITY_IDS,
     build_sensor_unique_id,
 )
 from ..water_heater_planner import (
-    PLANNING_HOUR,
     FULL_LEARNED_SAMPLES,
+    PLANNING_HOUR,
     ROLLING_WINDOW_DAYS,
     DailyObservation,
     HeatingWindow,
-    PowerModel,
     PlannedSlot,
+    PowerModel,
     SchedulePlan,
     ThresholdResult,
-    build_window_observations,
     build_schedule_plan,
+    build_window_observations,
     compute_max_hours_adequacy,
     derive_thresholds,
     estimate_runtime,
     heating_power_model,
-    planning_window_start,
     plan_state_at,
+    planning_window_start,
 )
 
 if TYPE_CHECKING:
@@ -620,7 +619,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
 
     def _add_power_sample(self, ts: datetime, value: float) -> None:
         """Append a sample, keeping the deque sorted, and drop expired ones."""
-        ts = ts.astimezone(timezone.utc)
+        ts = ts.astimezone(UTC)
         if self._power_samples and ts < self._power_samples[-1][0]:
             # The clock went backwards; keep the samples ordered by time.
             return
@@ -659,7 +658,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         for row in rows:
             try:
                 raw_ts, raw_value = row
-                ts = datetime.fromtimestamp(float(raw_ts), tz).astimezone(timezone.utc)
+                ts = datetime.fromtimestamp(float(raw_ts), tz).astimezone(UTC)
                 value = float(raw_value)
             except (TypeError, ValueError, OSError, OverflowError):
                 continue
@@ -688,7 +687,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         self._add_humidity_sample(dt_util.now(), humidity)
 
     def _add_humidity_sample(self, ts: datetime, value: float | None) -> None:
-        ts = ts.astimezone(timezone.utc)
+        ts = ts.astimezone(UTC)
         if self._humidity_samples and ts < self._humidity_samples[-1][0]:
             return
         valid = value is not None and math.isfinite(value) and 0 <= value <= 100

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import time
 from typing import Any
 
-import voluptuous as vol
 from homeassistant.helpers.selector import (
     EntitySelector,
     EntitySelectorConfig,
@@ -14,6 +13,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     TimeSelector,
 )
+import voluptuous as vol
 
 from .battery_planner import DEFAULT_ROUND_TRIP_EFFICIENCY
 

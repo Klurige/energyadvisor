@@ -49,9 +49,9 @@ Model:
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+import math
 
 MODE_STANDBY = "standby"
 MODE_CHARGE = "charge"

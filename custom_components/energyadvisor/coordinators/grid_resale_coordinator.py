@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 import logging
-import sqlite3
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers.event import (
-    async_track_state_change_event,
     async_track_point_in_utc_time,
+    async_track_state_change_event,
 )
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -21,8 +21,8 @@ from ..grid_resale import (
     CONF_RESALE_SOURCES_NEED_REVIEW,
     MAX_CAPTURE_GAP,
     POWER_KEYS,
-    ResaleLedger,
     STOCKHOLM,
+    ResaleLedger,
     power_kw,
     resale_sources_configured,
 )
@@ -104,7 +104,7 @@ class GridResaleCoordinator(DataUpdateCoordinator[dict]):
         if self._unsubscribe_year_reset is not None:
             self._unsubscribe_year_reset()
         year = now.astimezone(STOCKHOLM).year
-        boundary = datetime(year + 1, 1, 1, tzinfo=STOCKHOLM).astimezone(timezone.utc)
+        boundary = datetime(year + 1, 1, 1, tzinfo=STOCKHOLM).astimezone(UTC)
         self._unsubscribe_year_reset = async_track_point_in_utc_time(
             self.hass, self._async_new_year, boundary
         )
@@ -233,7 +233,7 @@ class GridResaleCoordinator(DataUpdateCoordinator[dict]):
             raise ValueError("History source must be raw or hourly_estimate")
         if self._import_lock.locked():
             raise ValueError("A grid resale historical import is already running")
-        start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
         if source == "hourly_estimate" and any(
             stamp.minute or stamp.second or stamp.microsecond for stamp in (start, end)
         ):
@@ -310,7 +310,7 @@ class GridResaleCoordinator(DataUpdateCoordinator[dict]):
             for row in statistics.get(entity, []):
                 stamp = row["start"]
                 begin = (
-                    datetime.fromtimestamp(stamp, timezone.utc)
+                    datetime.fromtimestamp(stamp, UTC)
                     if isinstance(stamp, (int, float))
                     else dt_util.as_utc(stamp)
                 )

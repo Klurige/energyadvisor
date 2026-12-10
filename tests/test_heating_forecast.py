@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import math
 import random
 from unittest.mock import MagicMock, patch
@@ -39,8 +39,6 @@ from custom_components.energyadvisor.heating_model import (
     fit_heating_model,
     smooth_temperatures,
 )
-
-UTC = timezone.utc
 
 
 def _synthetic_series(days: int, *, seed: int = 3):

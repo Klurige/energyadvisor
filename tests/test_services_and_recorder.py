@@ -3,8 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 from homeassistant.exceptions import ServiceValidationError
+import pytest
 
 from custom_components.energyadvisor.const import DOMAIN
 from custom_components.energyadvisor.services import async_setup_services

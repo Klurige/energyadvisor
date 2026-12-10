@@ -1,10 +1,10 @@
 """Tests for the nordpool coordinator."""
 
 import datetime
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from homeassistant.exceptions import ServiceValidationError
+import pytest
 
 from custom_components.energyadvisor.coordinators.nordpool_coordinator import (
     NordpoolDataCoordinator,
@@ -43,7 +43,7 @@ def coordinator(mock_hass, mock_callback):
 @pytest.mark.asyncio
 async def test_start_stop(coordinator):
     """Test start and stop functionality."""
-    with patch.object(coordinator, "_task_remover", [None]) as mock_task_remover:
+    with patch.object(coordinator, "_task_remover", [None]):
         coordinator.start()
         assert coordinator._is_running is True
         assert coordinator._current_schedule_state[0] == "INITIAL_CALL_SCHEDULED"

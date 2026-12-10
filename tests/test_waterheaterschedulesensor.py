@@ -1,17 +1,20 @@
-from datetime import datetime, timedelta
 from collections import deque
+from datetime import datetime, timedelta
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
 from homeassistant.core import State
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.util import dt as dt_util
+import pytest
 from pytest_homeassistant_custom_component.common import (
     mock_restore_cache_with_extra_data,
 )
 
+from custom_components.energyadvisor.binary_sensor import (
+    async_setup_entry as async_setup_binary_sensor,
+)
 from custom_components.energyadvisor.const import (
     CONF_BATHROOM_HUMIDITY_ENTITY,
     CONF_WATER_HEATER_MAX_HOURS,
@@ -20,15 +23,7 @@ from custom_components.energyadvisor.const import (
     DOMAIN,
     PREFERRED_SENSOR_ENTITY_IDS,
 )
-from custom_components.energyadvisor.binary_sensor import (
-    async_setup_entry as async_setup_binary_sensor,
-)
 from custom_components.energyadvisor.models import EnergyAdvisorRuntimeData
-from custom_components.energyadvisor.water_heater_planner import (
-    DailyObservation,
-    HeatingWindow,
-    derive_thresholds,
-)
 from custom_components.energyadvisor.sensor import waterheaterschedulesensor
 from custom_components.energyadvisor.sensor.waterheaterschedulesensor import (
     PLAN_KEY,
@@ -36,6 +31,11 @@ from custom_components.energyadvisor.sensor.waterheaterschedulesensor import (
     SAMPLE_RETENTION,
     WaterHeaterDiagnosticsSensor,
     WaterHeaterScheduleSensor,
+)
+from custom_components.energyadvisor.water_heater_planner import (
+    DailyObservation,
+    HeatingWindow,
+    derive_thresholds,
 )
 
 
@@ -71,6 +71,7 @@ def test_unconfigured_power_model_accepts_none_options():
 
 def test_hot_water_form_preserves_power_model_threshold():
     import voluptuous as vol
+
     from custom_components.energyadvisor.config_flow_helpers import (
         _build_hot_water_schema,
     )

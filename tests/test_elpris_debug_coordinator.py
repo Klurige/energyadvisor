@@ -4,9 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import aiohttp
-import pytest
-
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+import pytest
 
 from custom_components.energyadvisor.coordinators import elpris_debug_coordinator
 from custom_components.energyadvisor.coordinators.elpris_debug_coordinator import (
@@ -219,9 +218,8 @@ async def test_select_date_404_raises_validation_error_and_publishes_nothing() -
         elpris_debug_coordinator,
         "async_get_clientsession",
         return_value=_session(_Response(status=404)),
-    ):
-        with pytest.raises(ServiceValidationError, match="No prices published"):
-            await coordinator.async_select_date(DAY)
+    ), pytest.raises(ServiceValidationError, match="No prices published"):
+        await coordinator.async_select_date(DAY)
 
     callback.assert_not_awaited()
     assert coordinator.selected_date is None
@@ -246,9 +244,8 @@ async def test_select_date_failures_raise_home_assistant_error(response) -> None
         elpris_debug_coordinator,
         "async_get_clientsession",
         return_value=_session(response),
-    ):
-        with pytest.raises(HomeAssistantError):
-            await coordinator.async_select_date(DAY)
+    ), pytest.raises(HomeAssistantError):
+        await coordinator.async_select_date(DAY)
 
     callback.assert_not_awaited()
 
@@ -263,9 +260,8 @@ async def test_select_date_empty_or_malformed_entries_are_rejected() -> None:
         elpris_debug_coordinator,
         "async_get_clientsession",
         return_value=_session(_Response(payload=malformed)),
-    ):
-        with pytest.raises(ServiceValidationError, match="No prices found"):
-            await coordinator.async_select_date(DAY)
+    ), pytest.raises(ServiceValidationError, match="No prices found"):
+        await coordinator.async_select_date(DAY)
 
     callback.assert_not_awaited()
 

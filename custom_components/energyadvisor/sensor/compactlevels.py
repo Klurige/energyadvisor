@@ -8,8 +8,8 @@ clock displays and similar integrations.
 from __future__ import annotations
 
 import asyncio
-import logging
 from datetime import datetime
+import logging
 from typing import TYPE_CHECKING
 
 from homeassistant.components.sensor import (
@@ -187,8 +187,7 @@ class CompactLevelsSensor(SensorEntity):
             await asyncio.sleep(next_update)
 
     def _fetch_compact_values(self) -> tuple[int, dict[str, str], int]:
-        global simulationLevelIndex, simulation_levels
-        global simulation_level_length_minutes, simulation_update_seconds
+        global simulationLevelIndex
 
         if simulationLevelIndex >= 0:
             result = {

@@ -9,15 +9,16 @@ publishes a full 192-slot contract.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
+import contextlib
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import math
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -36,9 +37,9 @@ from ..config_flow_helpers import (
     HOUSEHOLD_BINARY_ENTITY_KEYS,
 )
 from ..const import (
+    CONF_CENTRAL_HEATING_ACTIVE_ENTITY,
     CONF_CENTRAL_HEATING_POWER_ENTITY,
     CONF_CENTRAL_HEATING_POWER_W,
-    CONF_CENTRAL_HEATING_ACTIVE_ENTITY,
     CONF_DEHUMIDIFIER_POWER_ENTITY,
     CONF_DEHUMIDIFIER_POWER_W,
     CONF_POOL_PUMP_POWER_ENTITY,
@@ -620,7 +621,7 @@ class HouseholdForecastCoordinator:
         for cb in tuple(self._update_callbacks):
             try:
                 cb()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.exception("Error notifying household forecast listeners")
 
     def _set_status(self, message: str) -> None:
@@ -886,23 +887,21 @@ class HouseholdForecastCoordinator:
     def _close_db_sync(self) -> None:
         """Checkpoint WAL then close the database connection."""
         if self._db is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:  # noqa: BLE001
-                pass
             self._db.close()
             self._db = None
 
     def _parse_utc_timestamp(self, timestamp: str) -> datetime:
         """Parse a stored UTC timestamp string."""
-        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(timestamp)
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
 
     def _format_utc_timestamp(self, timestamp: datetime) -> str:
         """Format a UTC timestamp for storage."""
-        utc_timestamp = timestamp.astimezone(timezone.utc)
+        utc_timestamp = timestamp.astimezone(UTC)
         return utc_timestamp.isoformat(timespec="seconds")
 
     def _normalize_utc_timestamp(self, timestamp: datetime | None) -> datetime:
@@ -910,8 +909,8 @@ class HouseholdForecastCoordinator:
         if timestamp is None:
             return dt_util.utcnow()
         if timestamp.tzinfo is None:
-            return timestamp.replace(tzinfo=timezone.utc)
-        return timestamp.astimezone(timezone.utc)
+            return timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC)
 
     def _state_timestamp_utc(
         self, state: State, fallback: datetime | None = None
@@ -2858,9 +2857,9 @@ class HouseholdForecastCoordinator:
             slot_from_local = datetime.fromisoformat(slot_from_text)
             if slot_from_local.tzinfo is None:
                 slot_from_local = slot_from_local.replace(
-                    tzinfo=dt_util.now().tzinfo or timezone.utc
+                    tzinfo=dt_util.now().tzinfo or UTC
                 )
-            slot_start_utc = slot_from_local.astimezone(timezone.utc)
+            slot_start_utc = slot_from_local.astimezone(UTC)
             forecast_rows.append(
                 (
                     self._format_utc_timestamp(generated_at_utc),

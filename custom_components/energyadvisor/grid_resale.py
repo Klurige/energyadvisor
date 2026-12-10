@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import csv
+from datetime import UTC, datetime
 import json
 import math
 import os
+from pathlib import Path
 import sqlite3
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -101,7 +101,7 @@ def year_segments(start: datetime, end: datetime):
     """Split an interval exactly at Swedish tax-year boundaries."""
     while start < end:
         year = start.astimezone(STOCKHOLM).year
-        boundary = datetime(year + 1, 1, 1, tzinfo=STOCKHOLM).astimezone(timezone.utc)
+        boundary = datetime(year + 1, 1, 1, tzinfo=STOCKHOLM).astimezone(UTC)
         stop = min(end, boundary)
         yield year, start, stop
         start = stop
@@ -228,7 +228,7 @@ class ResaleLedger:
             conn.execute(
                 "INSERT OR IGNORE INTO configurations "
                 "(created_utc, options_json, rule_version) VALUES (?, ?, ?)",
-                (datetime.now(timezone.utc).isoformat(), payload, RULE_VERSION),
+                (datetime.now(UTC).isoformat(), payload, RULE_VERSION),
             )
             return conn.execute(
                 "SELECT id FROM configurations WHERE options_json=?", (payload,)
@@ -309,7 +309,7 @@ class ResaleLedger:
     ) -> tuple[int, set[int]]:
         if start.tzinfo is None or end.tzinfo is None or end <= start:
             raise ValueError("A resale interval must have increasing aware timestamps")
-        start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
         if values is not None and (
             set(values) != set(POWER_KEYS)
             or any(not math.isfinite(v) for v in values.values())
@@ -417,7 +417,7 @@ class ResaleLedger:
                 "sample_id, quality, grid_charge_kwh, battery_export_kwh, eligible_kwh, allowance_kwh) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                     replacement_sample_id,
                     *tuple(row),
                 ),
@@ -508,7 +508,7 @@ class ResaleLedger:
                 "INSERT INTO imports (created_utc, start_utc, end_utc, source, inserted, skipped) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (
-                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(UTC).isoformat(),
                     start.isoformat(),
                     end.isoformat(),
                     source,

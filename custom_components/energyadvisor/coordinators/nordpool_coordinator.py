@@ -8,15 +8,16 @@ Outputs:
       resulting payload to the Energy Advisor price sensor.
 """
 
+from collections.abc import Callable, Coroutine
+from datetime import date, datetime, timedelta
 import logging
-from datetime import timedelta, date, datetime, time
-from typing import Callable, Any, Coroutine
+from typing import Any
 
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
-from homeassistant.const import STATE_UNKNOWN, STATE_UNAVAILABLE
 
 _LOGGER = logging.getLogger(__name__)
 

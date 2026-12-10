@@ -42,6 +42,7 @@ from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from itertools import pairwise
 import math
 from typing import Literal
 
@@ -122,7 +123,7 @@ def heating_power_model(
     rows = list(samples)
     if rows and rows[-1][0] < now:
         rows.append((now, -1.0))
-    for (begin, power), (end, _) in zip(rows, rows[1:]):
+    for (begin, power), (end, _) in pairwise(rows):
         start, finish = begin.timestamp(), end.timestamp()
         if (
             finish <= start
@@ -500,7 +501,7 @@ def build_window_observations(
     return observations
 
 
-def _finite_non_negative(value: float | int | None) -> float | None:
+def _finite_non_negative(value: float | None) -> float | None:
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -733,7 +734,7 @@ def build_daily_observation(
         max_gap_seconds = max(max_gap_seconds, start_gap)
         missing_seconds += start_gap
 
-    for (start, value), (end, _next_value) in zip(timeline, timeline[1:]):
+    for (start, value), (end, _next_value) in pairwise(timeline):
         if end <= start:
             continue
         gap = (end - start).total_seconds()
@@ -1008,7 +1009,7 @@ def build_schedule_plan(
 
     required_hours = max(0.0, required_runtime_hours)
     required_slots = math.ceil(required_hours / SLOT_HOURS)
-    max_slots = max(0, int(math.floor(max_hours / SLOT_HOURS + 1e-9)))
+    max_slots = max(0, math.floor(max_hours / SLOT_HOURS + 1e-9))
 
     runtime_capped = required_slots > max_slots
     target_slots = min(required_slots, max_slots)

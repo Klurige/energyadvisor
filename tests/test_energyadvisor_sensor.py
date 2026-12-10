@@ -1,35 +1,35 @@
+import datetime
 import sys
 import types
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
-import datetime
 from zoneinfo import ZoneInfo  # Requires Python 3.9+
 
-from homeassistant.core import HomeAssistant, State
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers.device_registry import DeviceInfo
+import pytest
+
+from custom_components.energyadvisor.const import (
+    CONF_ELECTRICITY_VAT,
+    CONF_GRID_ENERGY_TAX,
+    CONF_GRID_FIXED_CREDIT,
+    CONF_GRID_FIXED_FEE,
+    CONF_GRID_VARIABLE_CREDIT,
+    CONF_GRID_VARIABLE_FEE,
+    CONF_HIGH_THRESHOLD,
+    CONF_LOW_THRESHOLD,
+    CONF_NORDPOOL_PRICES_SENSOR,
+    CONF_SUPPLIER_FIXED_CREDIT,
+    CONF_SUPPLIER_FIXED_FEE,
+    CONF_SUPPLIER_VARIABLE_CREDIT,
+    CONF_SUPPLIER_VARIABLE_FEE,
+)
 
 # If dt_util is used directly by the sensor for parsing, ensure it's available or mock its usage if complex.
 # from homeassistant.util import dt as dt_util
-
 from custom_components.energyadvisor.sensor.price import (
     PriceSensor,
-)
-from custom_components.energyadvisor.const import (
-    CONF_NORDPOOL_PRICES_SENSOR,
-    CONF_LOW_THRESHOLD,
-    CONF_HIGH_THRESHOLD,
-    CONF_SUPPLIER_FIXED_FEE,
-    CONF_SUPPLIER_VARIABLE_FEE,
-    CONF_SUPPLIER_FIXED_CREDIT,
-    CONF_SUPPLIER_VARIABLE_CREDIT,
-    CONF_GRID_FIXED_FEE,
-    CONF_GRID_VARIABLE_FEE,
-    CONF_GRID_FIXED_CREDIT,
-    CONF_GRID_VARIABLE_CREDIT,
-    CONF_GRID_ENERGY_TAX,
-    CONF_ELECTRICITY_VAT,
 )
 
 # Default config for tests
@@ -59,8 +59,6 @@ TODAY_DATE = datetime.date(2025, 6, 1)
 # Mock pynordpool before any imports that require it
 @pytest.fixture(autouse=True, scope="session")
 def mock_pynordpool():
-    import sys
-    import types
 
     sys.modules["pynordpool"] = types.ModuleType("pynordpool")
     # Optionally, add dummy Currency and other attributes if needed
@@ -217,18 +215,17 @@ async def test_async_update_data_24_hours_today(sensor_instance, mock_hass):
 
     start_of_today_utc = datetime.datetime.combine(
         TODAY_DATE, datetime.time.min, tzinfo=TEST_TIMEZONE
-    ).astimezone(datetime.timezone.utc)
+    ).astimezone(datetime.UTC)
     nordpool_data = create_nordpool_raw_data(start_of_today_utc, 96, prices_mwh)
 
-    with patch("homeassistant.util.dt.now", return_value=now_local):
-        with patch(
-            "custom_components.energyadvisor.sensor.price.datetime.datetime"
-        ) as mock_dt:
-            mock_dt.now.return_value = now_local  # For datetime.datetime.now(local_tz)
-            mock_dt.combine = datetime.datetime.combine
-            mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
+    with patch("homeassistant.util.dt.now", return_value=now_local), patch(
+        "custom_components.energyadvisor.sensor.price.datetime.datetime"
+    ) as mock_dt:
+        mock_dt.now.return_value = now_local  # For datetime.datetime.now(local_tz)
+        mock_dt.combine = datetime.datetime.combine
+        mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
 
-            await sensor_instance.async_update_data(nordpool_data)
+        await sensor_instance.async_update_data(nordpool_data)
 
     assert len(sensor_instance._rates) == 96
     # At 10:30, the current slot is 10:30-10:45 (index 42).
@@ -277,17 +274,16 @@ async def test_async_update_data_48_hours_today_and_tomorrow(
 
     start_of_today_utc = datetime.datetime.combine(
         TODAY_DATE, datetime.time.min, tzinfo=TEST_TIMEZONE
-    ).astimezone(datetime.timezone.utc)
+    ).astimezone(datetime.UTC)
     nordpool_data = create_nordpool_raw_data(start_of_today_utc, 192, prices_mwh)
 
-    with patch("homeassistant.util.dt.now", return_value=now_local):
-        with patch(
-            "custom_components.energyadvisor.sensor.price.datetime.datetime"
-        ) as mock_dt:
-            mock_dt.now.return_value = now_local
-            mock_dt.combine = datetime.datetime.combine
-            mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
-            await sensor_instance.async_update_data(nordpool_data)
+    with patch("homeassistant.util.dt.now", return_value=now_local), patch(
+        "custom_components.energyadvisor.sensor.price.datetime.datetime"
+    ) as mock_dt:
+        mock_dt.now.return_value = now_local
+        mock_dt.combine = datetime.datetime.combine
+        mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
+        await sensor_instance.async_update_data(nordpool_data)
 
     assert len(sensor_instance._rates) == 192
     # Spot price for the 10:30-10:45 slot today (index 42).
@@ -338,23 +334,22 @@ async def test_async_update_data_48_hours_yesterday_and_today(
     yesterday_date = TODAY_DATE - datetime.timedelta(days=1)
     start_of_yesterday_utc = datetime.datetime.combine(
         yesterday_date, datetime.time.min, tzinfo=TEST_TIMEZONE
-    ).astimezone(datetime.timezone.utc)
+    ).astimezone(datetime.UTC)
     nordpool_data = create_nordpool_raw_data(start_of_yesterday_utc, 192, prices_mwh)
 
     # Initial call to async_update_data populates all 192 quarter-hour rates.
     # The subsequent _update_sensor_state_from_current_rate (called internally) will purge.
-    with patch("homeassistant.util.dt.now", return_value=now_local):
-        with patch(
-            "custom_components.energyadvisor.sensor.price.datetime.datetime"
-        ) as mock_dt:
-            mock_dt.now.return_value = now_local
-            mock_dt.combine = datetime.datetime.combine
-            mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
+    with patch("homeassistant.util.dt.now", return_value=now_local), patch(
+        "custom_components.energyadvisor.sensor.price.datetime.datetime"
+    ) as mock_dt:
+        mock_dt.now.return_value = now_local
+        mock_dt.combine = datetime.datetime.combine
+        mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
 
-            # Before calling async_update_data, _rates is empty
-            assert not sensor_instance._rates
+        # Before calling async_update_data, _rates is empty
+        assert not sensor_instance._rates
 
-            await sensor_instance.async_update_data(nordpool_data)
+        await sensor_instance.async_update_data(nordpool_data)
 
     # After async_update_data, _update_sensor_state_from_current_rate has run.
     # It purges rates older than "today_local" (which is TODAY_DATE based on mocked now_local).
@@ -399,7 +394,7 @@ async def test_price_waits_for_current_data_and_does_not_publish_missing_data_as
     )
     freezer.move_to(now)
     assert not sensor_instance.available
-    valid = create_nordpool_raw_data(now.astimezone(datetime.timezone.utc), 1, [100])
+    valid = create_nordpool_raw_data(now.astimezone(datetime.UTC), 1, [100])
     await sensor_instance.async_update_data(valid)
     assert sensor_instance.available
     assert sensor_instance.state > 0
@@ -411,7 +406,7 @@ async def test_price_waits_for_current_data_and_does_not_publish_missing_data_as
 
     tomorrow = now + datetime.timedelta(days=1)
     await sensor_instance.async_update_data(
-        create_nordpool_raw_data(tomorrow.astimezone(datetime.timezone.utc), 1, [100])
+        create_nordpool_raw_data(tomorrow.astimezone(datetime.UTC), 1, [100])
     )
     assert not sensor_instance.available
 
@@ -429,7 +424,7 @@ async def test_a_genuine_zero_price_is_available(
     sensor.hass = mock_hass
     sensor.async_write_ha_state = MagicMock()
     await sensor.async_update_data(
-        create_nordpool_raw_data(now.astimezone(datetime.timezone.utc), 1, [0])
+        create_nordpool_raw_data(now.astimezone(datetime.UTC), 1, [0])
     )
     assert sensor.available
     assert sensor.state == 0
@@ -591,19 +586,18 @@ async def test_update_with_no_current_rate_data(sensor_instance, mock_hass):
     tomorrow_date = TODAY_DATE + datetime.timedelta(days=1)
     start_of_tomorrow_utc = datetime.datetime.combine(
         tomorrow_date, datetime.time.min, tzinfo=TEST_TIMEZONE
-    ).astimezone(datetime.timezone.utc)
+    ).astimezone(datetime.UTC)
     nordpool_data = create_nordpool_raw_data(start_of_tomorrow_utc, 96, [10] * 96)
 
-    with patch("homeassistant.util.dt.now", return_value=now_local):
-        with patch(
-            "custom_components.energyadvisor.sensor.price.datetime.datetime"
-        ) as mock_dt:
-            mock_dt.now.return_value = now_local
-            mock_dt.combine = datetime.datetime.combine
-            mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
+    with patch("homeassistant.util.dt.now", return_value=now_local), patch(
+        "custom_components.energyadvisor.sensor.price.datetime.datetime"
+    ) as mock_dt:
+        mock_dt.now.return_value = now_local
+        mock_dt.combine = datetime.datetime.combine
+        mock_dt.side_effect = lambda *args, **kw: datetime.datetime(*args, **kw)
 
-            # First, update with tomorrow's data. This will populate _rates.
-            await sensor_instance.async_update_data(nordpool_data)
+        # First, update with tomorrow's data. This will populate _rates.
+        await sensor_instance.async_update_data(nordpool_data)
 
     # After the update, because "now" is today, no current rate should be found.
     # The internal call to _update_sensor_state_from_current_rate should have set state to Unknown.

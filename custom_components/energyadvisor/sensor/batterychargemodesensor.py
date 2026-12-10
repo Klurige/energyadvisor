@@ -60,12 +60,12 @@ it out, and it is always on in the cheapest hours of the day.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 import logging
 import math
 import statistics
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -95,16 +95,16 @@ from ..battery_planner import (
 from ..const import (
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_DEGRADATION_COST,
-    CONF_BATTERY_SELL_MARGIN,
-    CONF_BATTERY_SELL_RESERVE_PCT,
-    DEFAULT_BATTERY_SELL_RESERVE_PCT,
-    DEFAULT_BATTERY_SELL_MARGIN,
     CONF_BATTERY_MAX_CHARGE_POWER_W,
     CONF_BATTERY_MAX_DISCHARGE_POWER_W,
     CONF_BATTERY_MAX_SOC_PCT,
     CONF_BATTERY_MIN_SOC_PCT,
+    CONF_BATTERY_SELL_MARGIN,
+    CONF_BATTERY_SELL_RESERVE_PCT,
     CONF_BATTERY_SOC_ENTITY,
     CONF_EXCLUDE_FROM_RECORDING,
+    DEFAULT_BATTERY_SELL_MARGIN,
+    DEFAULT_BATTERY_SELL_RESERVE_PCT,
     DOMAIN,
     PREFERRED_SENSOR_ENTITY_IDS,
     build_sensor_unique_id,
@@ -628,7 +628,7 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 - keep serving later requests
+            except Exception:  # keep serving later requests
                 _LOGGER.exception("Battery charge mode planning failed")
                 continue
             if self._replan_requested or self._removed:
@@ -777,7 +777,7 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
                 period_end = datetime.fromisoformat(end_value)
                 if period_end.tzinfo is None:
                     period_end = period_end.replace(tzinfo=local_tz)
-                end_ts = period_end.astimezone(timezone.utc).timestamp()
+                end_ts = period_end.astimezone(UTC).timestamp()
             except (OverflowError, OSError, ValueError):
                 continue
             intervals.append(

@@ -1,13 +1,9 @@
 """Tests for the solar forecast coordinator."""
 
-import bisect
-import importlib
-import math
+from collections import deque
+from datetime import UTC, date, datetime, timedelta
 import sqlite3
 import sys
-import types
-from collections import deque
-from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -84,8 +80,7 @@ if not _REAL_HA_AVAILABLE:
     sys.meta_path.insert(0, _HAMockFinder())
 
 # Now we can import the coordinator (it will get mock HA modules)
-from custom_components.energyadvisor.coordinators.solar_forecast_coordinator import (  # noqa: E402
-    CORRECTION_HALF_LIFE_DAYS,
+from custom_components.energyadvisor.coordinators.solar_forecast_coordinator import (
     DB_SCHEMA_VERSION,
     INTRADAY_MAX_SCALING,
     INTRADAY_MIN_SAMPLES,
@@ -102,9 +97,6 @@ from custom_components.energyadvisor.coordinators.solar_forecast_coordinator imp
     _solar_position,
     _solar_slot,
 )
-
-UTC = timezone.utc
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -413,7 +405,7 @@ class TestComputeCorrectionFactors:
             for i in range(MIN_CORRECTION_SAMPLES - 1)
         ]
         coord = self._coord_with_db(rows)
-        factors, n_samples, oldest = coord._compute_correction_factors_sync()
+        factors, n_samples, _oldest = coord._compute_correction_factors_sync()
         assert 5 not in factors
         assert n_samples == MIN_CORRECTION_SAMPLES - 1
 
@@ -424,7 +416,7 @@ class TestComputeCorrectionFactors:
             for i in range(MIN_CORRECTION_SAMPLES)
         ]
         coord = self._coord_with_db(rows)
-        factors, n_samples, oldest = coord._compute_correction_factors_sync()
+        factors, _n_samples, _oldest = coord._compute_correction_factors_sync()
         assert 10 in factors
         # Ratio is 200/100 = 2.0 for all samples → factor should be ~2.0
         assert abs(factors[10] - 2.0) < 0.1
@@ -596,7 +588,7 @@ class TestCollectOmData:
         coord = self._coord_with_state({"watts": {ts: 1500}})
         result = coord._collect_om_data()
         assert len(result) == 1
-        value = list(result.values())[0]
+        value = next(iter(result.values()))
         assert value == 1500.0
 
     def test_forecasts_list_parsed(self):
@@ -608,7 +600,7 @@ class TestCollectOmData:
         )
         result = coord._collect_om_data()
         assert len(result) == 1
-        value = list(result.values())[0]
+        value = next(iter(result.values()))
         assert value == 3500.0  # 3.5 kW → 3500 W
 
     def test_filters_by_time_window(self):
@@ -620,7 +612,7 @@ class TestCollectOmData:
         coord = self._coord_with_state({"watts": {far_future: 1000, near: 2000}})
         result = coord._collect_om_data()
         assert len(result) == 1
-        assert list(result.values())[0] == 2000.0
+        assert next(iter(result.values())) == 2000.0
 
     def test_entity_not_found_returns_empty(self):
         coord = _make_coordinator(forecast_entity="sensor.nonexistent")

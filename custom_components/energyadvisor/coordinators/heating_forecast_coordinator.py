@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import logging
 import math
 from typing import Any
@@ -530,7 +530,7 @@ class HeatingForecastCoordinator:
         for cb in tuple(self._update_callbacks):
             try:
                 cb()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.exception("Error notifying heating forecast listeners")
 
     # -- Refresh -------------------------------------------------------------
@@ -583,7 +583,7 @@ class HeatingForecastCoordinator:
             result = await instance.async_add_executor_job(
                 self._load_statistics_sync, start_utc, end_utc
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             _LOGGER.exception("Could not read heating statistics from the recorder")
             self._statistics_warnings = [WARNING_RECORDER_UNAVAILABLE]
             return
@@ -658,7 +658,7 @@ class HeatingForecastCoordinator:
             for row in stats.get(entity, []) if entity in valid_ids else []:
                 start = row.get("start")
                 if isinstance(start, (int, float)):
-                    hour = datetime.fromtimestamp(start, timezone.utc)
+                    hour = datetime.fromtimestamp(start, UTC)
                 elif isinstance(start, datetime):
                     hour = dt_util.as_utc(start)
                 else:
@@ -703,7 +703,7 @@ class HeatingForecastCoordinator:
             model = await self.hass.async_add_executor_job(
                 fit_heating_model, temps, winds, heating, local_hours, day_types, ages
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             _LOGGER.exception("Heating model training failed")
             model = None
         self._trained_at = now_utc

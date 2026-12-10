@@ -12,7 +12,7 @@ LOGGER = logging.getLogger(__package__)
 # Development configuration — imported from dev_config.py (gitignored).
 # If the file is missing, dev features are disabled with safe defaults.
 try:
-    from . import dev_config as _dev_config  # noqa: F401
+    from . import dev_config as _dev_config
 except ImportError:
     DEV_DEFAULTS_ENABLED = False
     DEV_DEFAULTS: dict = {}  # type: ignore[no-redef]

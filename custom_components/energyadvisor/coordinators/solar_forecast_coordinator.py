@@ -52,17 +52,18 @@ migrated into solar-position bins while v0/v1 data is cleared.
 from __future__ import annotations
 
 import bisect
+from collections import defaultdict, deque
+from collections.abc import Callable
+import contextlib
+from datetime import UTC, date, datetime, timedelta
 import logging
 import math
 import os
 import sqlite3
-from collections import defaultdict, deque
-from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import aiohttp
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import (
@@ -390,7 +391,7 @@ class SolarForecastCoordinator:
             local_dt = datetime(d.year, d.month, d.day, tzinfo=tz) + timedelta(
                 minutes=old_slot * 15 + 7
             )
-            utc_dt = local_dt.astimezone(timezone.utc)
+            utc_dt = local_dt.astimezone(UTC)
             new_slot = _solar_slot(
                 lat, lon, utc_dt, SLOT_ELEVATION_STEP, SLOT_AZIMUTH_BINS
             )
@@ -416,10 +417,8 @@ class SolarForecastCoordinator:
     def _close_db_sync(self) -> None:
         """Checkpoint WAL then close the database connection."""
         if self._db is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:  # noqa: BLE001
-                pass
             self._db.close()
             self._db = None
 
@@ -581,7 +580,7 @@ class SolarForecastCoordinator:
             dt = datetime.fromisoformat(str(ts_str).replace(".0000000", ""))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=self._local_tz)
-            return dt.astimezone(timezone.utc)
+            return dt.astimezone(UTC)
         except (ValueError, TypeError):
             return None
 
@@ -603,7 +602,7 @@ class SolarForecastCoordinator:
         # The chart spans the full calendar day; we need historical values too.
         now_local = datetime.now(local_tz)
         local_midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-        day_start_utc = local_midnight.astimezone(timezone.utc)
+        day_start_utc = local_midnight.astimezone(UTC)
         horizon = day_start_utc + timedelta(hours=49)  # today + tomorrow + 1 h buffer
         result: dict[datetime, float] = {}
 
@@ -743,7 +742,7 @@ class SolarForecastCoordinator:
                 )
             return []
 
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.now(UTC)
 
         # Anchor to local midnight so today's past slots are included.
         # Snapshot timezone once — this method runs in an executor thread and
@@ -753,9 +752,7 @@ class SolarForecastCoordinator:
         now_local = now_utc.astimezone(local_tz)
         local_midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
         today_local = now_local.date()
-        first_period_end = local_midnight.astimezone(timezone.utc) + timedelta(
-            minutes=15
-        )
+        first_period_end = local_midnight.astimezone(UTC) + timedelta(minutes=15)
 
         # Take a snapshot of mutable coordinator state so the executor thread
         # doesn't race with event-loop mutations on a subsequent _refresh call.
@@ -870,7 +867,7 @@ class SolarForecastCoordinator:
             val = float(new_state.state)
         except ValueError:
             return
-        self._power_buffer.append((datetime.now(timezone.utc), val))
+        self._power_buffer.append((datetime.now(UTC), val))
 
     async def _dev_poll_power(self, _now=None) -> None:
         """Poll the remote HA REST API for the solar power value (dev mode only).
@@ -890,7 +887,7 @@ class SolarForecastCoordinator:
                     state_val = data.get("state", "")
                     if state_val not in ("unknown", "unavailable"):
                         val = float(state_val)
-                        self._power_buffer.append((datetime.now(timezone.utc), val))
+                        self._power_buffer.append((datetime.now(UTC), val))
                         _LOGGER.debug(
                             "Dev power poll: %s = %.1f W", _DEV_POWER_ENTITY, val
                         )

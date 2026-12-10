@@ -10,19 +10,19 @@ Credentials are read from custom_components/energyadvisor/dev_config.py.
 from __future__ import annotations
 
 import argparse
+from datetime import UTC, datetime, timedelta
 import json
-import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
+import sys
 from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 # Add project root to path so we can import dev_config
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "custom_components" / "energyadvisor"))
 
 try:
-    from dev_config import HA_URL, HA_TOKEN
+    from dev_config import HA_TOKEN, HA_URL
 except ImportError:
     print("ERROR: dev_config.py not found or missing HA_URL/HA_TOKEN.")
     print("Create custom_components/energyadvisor/dev_config.py with:")
@@ -54,7 +54,7 @@ def fetch_history(
         print("ERROR: HA_URL and HA_TOKEN must be set in dev_config.py")
         sys.exit(1)
 
-    start_time = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    start_time = (datetime.now(UTC) - timedelta(days=days)).isoformat()
     entity_filter = ",".join(entity_ids)
 
     url = f"{HA_URL.rstrip('/')}/api/history/period/{start_time}"

@@ -37,7 +37,11 @@ def version_repo(tmp_path):
 
 def bump(repo):
     return subprocess.run(
-        [sys.executable, str(SCRIPT)], cwd=repo, capture_output=True, text=True
+        [sys.executable, str(SCRIPT)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -149,6 +153,7 @@ def release(repo, env):
             env=env,
             capture_output=True,
             text=True,
+            check=False,
         )
         if result.returncode:
             return result
@@ -232,6 +237,7 @@ def push(repo, *refs, remote="origin"):
         ],
         capture_output=True,
         text=True,
+        check=False,
     )
 
 
@@ -343,6 +349,7 @@ def test_push_rejects_unverifiable_remote(push_repo, tmp_path):
         f"refs/heads/master {'0' * 40}\n",
         capture_output=True,
         text=True,
+        check=False,
     )
 
     assert result.returncode != 0

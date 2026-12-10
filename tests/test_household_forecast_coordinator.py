@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 import json
-import sqlite3
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from homeassistant.util import dt as dt_util
+import pytest
 
 from custom_components.energyadvisor.const import (
     CONF_BATTERY_SOC_ENTITY,
@@ -20,9 +20,9 @@ from custom_components.energyadvisor.const import (
     CONF_CENTRAL_HEATING_POWER_W,
     CONF_DEHUMIDIFIER_POWER_ENTITY,
     CONF_DEHUMIDIFIER_POWER_W,
-    CONF_POWER_METER_CONSUMPTION,
     CONF_POOL_PUMP_POWER_ENTITY,
     CONF_POOL_PUMP_POWER_W,
+    CONF_POWER_METER_CONSUMPTION,
     CONF_WATER_HEATER_ACTIVE_ENTITY,
     CONF_WATER_HEATER_POWER_ENTITY,
     CONF_WATER_HEATER_POWER_W,
@@ -36,8 +36,6 @@ from custom_components.energyadvisor.coordinators.household_forecast_coordinator
     HouseholdForecastCoordinator,
     _WeightedStats,
 )
-
-UTC = timezone.utc
 
 
 def _make_coordinator(

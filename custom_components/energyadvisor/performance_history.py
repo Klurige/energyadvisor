@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from typing import Any
 
 from homeassistant.core import HomeAssistant, State
@@ -61,8 +62,8 @@ def load_recorder(
     )
 
     start, end = day_bounds(day, tz_name)
-    begin = datetime.fromtimestamp(start, timezone.utc) - timedelta(days=1)
-    finish = datetime.fromtimestamp(end, timezone.utc) + timedelta(minutes=5)
+    begin = datetime.fromtimestamp(start, UTC) - timedelta(days=1)
+    finish = datetime.fromtimestamp(end, UTC) + timedelta(minutes=5)
     ids = list(set(entities.values()))
     history = get_significant_states(
         hass,
@@ -94,8 +95,8 @@ def load_recorder(
     for period in ("5minute", "hour"):
         stats[period] = statistics_during_period(
             hass,
-            datetime.fromtimestamp(start, timezone.utc) - timedelta(hours=1),
-            datetime.fromtimestamp(end, timezone.utc),
+            datetime.fromtimestamp(start, UTC) - timedelta(hours=1),
+            datetime.fromtimestamp(end, UTC),
             statistic_ids,
             period,
             None,
@@ -205,7 +206,7 @@ def counter_intervals(
 ) -> tuple[Interval, ...]:
     intervals = []
     ordered = sorted(readings, key=lambda row: row["time"])
-    for previous, current in zip(ordered, ordered[1:]):
+    for previous, current in pairwise(ordered):
         left, right = finite(previous["state"]), finite(current["state"])
         factor = unit_factor(current["attributes"].get("unit_of_measurement"), role)
         if left is None or right is None or factor is None:
@@ -234,7 +235,7 @@ def statistic_intervals(
         return ()
     result = []
     ordered = sorted(rows, key=lambda row: stamp(row["start"]))
-    for previous, current in zip(ordered, ordered[1:]):
+    for previous, current in pairwise(ordered):
         before, after = finite(previous.get("sum")), finite(current.get("sum"))
         begin = stamp(current["start"])
         if (

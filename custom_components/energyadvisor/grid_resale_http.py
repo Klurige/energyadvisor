@@ -1,7 +1,7 @@
 """Authenticated access to explicitly generated CSV snapshots."""
 
-import re
 from pathlib import Path
+import re
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView

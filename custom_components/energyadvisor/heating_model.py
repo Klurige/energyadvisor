@@ -281,8 +281,7 @@ def _fit_candidate(
     for row in rows:
         temp = row.temps_eff[tau_index]
         degree = balance_c - temp
-        if degree < 0.0:
-            degree = 0.0
+        degree = max(degree, 0.0)
         backup = 0.0
         if backup_c is not None and temp < backup_c:
             backup = backup_c - temp

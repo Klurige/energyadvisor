@@ -1,15 +1,15 @@
 """Test component setup."""
 
-from types import SimpleNamespace
 import sys
 import types
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
-
-import pytest
 
 from homeassistant.const import Platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.energyadvisor import (
     PLATFORMS,
@@ -23,8 +23,6 @@ from custom_components.energyadvisor.const import (
     build_sensor_unique_id,
 )
 from custom_components.energyadvisor.models import EnergyAdvisorRuntimeData
-
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 
 class MockCurrency:

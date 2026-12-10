@@ -5,19 +5,18 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
 
 from .const import DOMAIN, LOGGER, PREFERRED_SENSOR_ENTITY_IDS, build_sensor_unique_id
-from .models import EnergyAdvisorRuntimeData
-from .grid_resale_http import GridResaleExportView
 from .grid_resale import migrate_resale_options, resale_sources_configured
+from .grid_resale_http import GridResaleExportView
+from .models import EnergyAdvisorRuntimeData
 from .services import (
     async_remove_debug_services,
     async_setup_debug_services,
-    async_setup_services,
-    async_setup_resale_services,
     async_setup_performance_service,
+    async_setup_resale_services,
+    async_setup_services,
 )
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
@@ -147,11 +146,14 @@ async def _async_migrate_entity_registry(
             continue
 
         new_entity_id = updates.get("new_entity_id")
-        if new_entity_id and registry.async_get(new_entity_id) is None:
-            if hass.states.get(new_entity_id) is not None:
-                # Clear stale restored states so the registry rename can claim the
-                # preferred entity ID during staged naming migrations.
-                hass.states.async_remove(new_entity_id)
+        if (
+            new_entity_id
+            and registry.async_get(new_entity_id) is None
+            and hass.states.get(new_entity_id) is not None
+        ):
+            # Clear stale restored states so the registry rename can claim the
+            # preferred entity ID during staged naming migrations.
+            hass.states.async_remove(new_entity_id)
 
         registry.async_update_entity(entity_entry.entity_id, **updates)
 

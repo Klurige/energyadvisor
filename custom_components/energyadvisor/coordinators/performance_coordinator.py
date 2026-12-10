@@ -55,25 +55,26 @@ else:
 
 from ..const import DOMAIN
 from ..performance import (
-    DayEvidence,
     FORMULA_VERSION,
     HEATER_RUN_FIELDS,
+    DayEvidence,
     aggregate_days,
     day_bounds,
     evaluate_day,
     exclusion_reasons,
     finite,
 )
-from ..performance_config import EvaluationSettings, PREFIX, source_entities
+from ..performance_config import PREFIX, EvaluationSettings, source_entities
 from ..performance_history import build_evidence, load_recorder
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
-    from ..sensor.price import PriceSensor
+
     from ..sensor.batterychargemodesensor import BatteryChargeModeSensor
+    from ..sensor.price import PriceSensor
     from ..sensor.waterheaterschedulesensor import (
-        WaterHeaterScheduleSensor,
         WaterHeaterDiagnosticsSensor,
+        WaterHeaterScheduleSensor,
     )
 
 _LOGGER = logging.getLogger(__name__)

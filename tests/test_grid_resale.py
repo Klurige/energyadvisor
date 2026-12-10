@@ -1,16 +1,16 @@
 """Accounting, persistence and HA boundaries for the grid resale ledger."""
 
 import csv
+from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from aiohttp import web
 from homeassistant.core import State
 from homeassistant.exceptions import ServiceValidationError
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.energyadvisor.config_flow import EnergyAdvisorOptionFlowHandler
@@ -21,8 +21,8 @@ from custom_components.energyadvisor.coordinators.grid_resale_coordinator import
 from custom_components.energyadvisor.grid_resale import (
     CONF_RESALE_SOURCES_NEED_REVIEW,
     POWER_KEYS,
-    ResaleLedger,
     STOCKHOLM,
+    ResaleLedger,
     flows,
     migrate_resale_options,
     power_kw,
@@ -31,7 +31,7 @@ from custom_components.energyadvisor.grid_resale_http import GridResaleExportVie
 from custom_components.energyadvisor.sensor.gridresalesensor import GridResaleSensor
 from custom_components.energyadvisor.services import async_setup_resale_services
 
-BASE = datetime(2025, 6, 1, tzinfo=timezone.utc)
+BASE = datetime(2025, 6, 1, tzinfo=UTC)
 HOUR = timedelta(hours=1)
 
 
@@ -96,7 +96,7 @@ def test_solar_cannot_create_allowance_or_count_as_direct_export(ledger):
 
 
 def test_swedish_year_boundary_expires_allowance_and_splits_interval(ledger):
-    midnight = datetime(2026, 1, 1, tzinfo=STOCKHOLM).astimezone(timezone.utc)
+    midnight = datetime(2026, 1, 1, tzinfo=STOCKHOLM).astimezone(UTC)
     ledger.record(
         midnight - HOUR * 2, midnight - HOUR, values(battery=2, imported=2), {}, 1
     )
@@ -111,7 +111,7 @@ def test_swedish_year_boundary_expires_allowance_and_splits_interval(ledger):
 
 
 def test_charge_crossing_new_year_is_split_between_allowances(ledger):
-    midnight = datetime(2026, 1, 1, tzinfo=STOCKHOLM).astimezone(timezone.utc)
+    midnight = datetime(2026, 1, 1, tzinfo=STOCKHOLM).astimezone(UTC)
     ledger.record(
         midnight - HOUR, midnight + HOUR, values(battery=1, imported=1), {}, 1
     )
@@ -608,9 +608,7 @@ async def test_history_action_rejects_future_naive_and_unaligned_timestamps(
             BASE.replace(tzinfo=None), BASE + HOUR, "raw"
         )
     with pytest.raises(ValueError, match="future"):
-        await coordinator.async_import_history(
-            BASE, datetime.now(timezone.utc) + HOUR, "raw"
-        )
+        await coordinator.async_import_history(BASE, datetime.now(UTC) + HOUR, "raw")
     with pytest.raises(ValueError, match="whole UTC hour"):
         await coordinator.async_import_history(
             BASE + timedelta(minutes=1), BASE + HOUR, "hourly_estimate"
@@ -664,8 +662,8 @@ async def test_setup_restart_and_new_year_keep_database_but_expire_allowance(
     from custom_components.energyadvisor.models import EnergyAdvisorRuntimeData
 
     entry, coordinator = make_coordinator(hass, tmp_path)
-    now = datetime.now(timezone.utc)
-    for role, entity in coordinator.entities.items():
+    now = datetime.now(UTC)
+    for entity in coordinator.entities.values():
         hass.states.async_set(entity, "0", {"unit_of_measurement": "kW"})
     await coordinator.async_setup()
     before = now - HOUR * 2
@@ -684,7 +682,7 @@ async def test_setup_restart_and_new_year_keep_database_but_expire_allowance(
     assert restored.data["allowance_kwh"] == 1
     assert restored.data["recorded_restart_gaps"] == 1
     year = now.astimezone(STOCKHOLM).year
-    boundary = datetime(year + 1, 1, 1, tzinfo=STOCKHOLM).astimezone(timezone.utc)
+    boundary = datetime(year + 1, 1, 1, tzinfo=STOCKHOLM).astimezone(UTC)
     await restored._async_new_year(boundary)
     assert restored.data["tax_year"] == year + 1
     assert restored.data["eligible_export_kwh"] == 0
@@ -774,6 +772,7 @@ def test_legacy_sources_migrate_without_changing_shared_configuration(enabled):
 
 async def test_conflicting_legacy_sources_raise_repair_without_touching_ledger(hass):
     from homeassistant.helpers import issue_registry as ir
+
     from custom_components.energyadvisor import async_setup_entry
 
     entry = MockConfigEntry(

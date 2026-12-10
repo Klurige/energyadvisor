@@ -6,23 +6,23 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .coordinators.performance_coordinator import PerformanceCoordinator
-    from .coordinators.grid_resale_coordinator import GridResaleCoordinator
-    from .sensor.compactlevels import CompactLevelsSensor
-    from .sensor.price import PriceSensor
-    from .coordinators.nordpool_coordinator import NordpoolDataCoordinator
     from .coordinators.elpris_debug_coordinator import ElprisDebugCoordinator
-    from .sensor.householdforecastsensor import HouseholdForecastSensor
-    from .coordinators.household_forecast_coordinator import (
-        HouseholdForecastCoordinator,
-    )
-    from .sensor.solarforecastsensor import SolarForecastSensor
-    from .sensor.waterheaterschedulesensor import WaterHeaterScheduleSensor
-    from .sensor.heatingforecastsensor import HeatingForecastSensor
+    from .coordinators.grid_resale_coordinator import GridResaleCoordinator
     from .coordinators.heating_forecast_coordinator import (
         HeatingForecastCoordinator,
     )
+    from .coordinators.household_forecast_coordinator import (
+        HouseholdForecastCoordinator,
+    )
+    from .coordinators.nordpool_coordinator import NordpoolDataCoordinator
+    from .coordinators.performance_coordinator import PerformanceCoordinator
     from .coordinators.solar_forecast_coordinator import SolarForecastCoordinator
+    from .sensor.compactlevels import CompactLevelsSensor
+    from .sensor.heatingforecastsensor import HeatingForecastSensor
+    from .sensor.householdforecastsensor import HouseholdForecastSensor
+    from .sensor.price import PriceSensor
+    from .sensor.solarforecastsensor import SolarForecastSensor
+    from .sensor.waterheaterschedulesensor import WaterHeaterScheduleSensor
 
 
 @dataclass(slots=True)

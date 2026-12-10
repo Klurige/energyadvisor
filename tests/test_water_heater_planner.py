@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -406,7 +406,7 @@ def test_learning_requires_category_specific_history() -> None:
 def test_window_learning_handles_daylight_saving_transition() -> None:
     start = datetime(2026, 3, 28, 20, tzinfo=TZ)
     end = datetime(2026, 3, 29, 20, tzinfo=TZ)
-    start_utc = start.astimezone(timezone.utc)
+    start_utc = start.astimezone(UTC)
     samples = [
         (start_utc + timedelta(minutes=5 * index), 50.0) for index in range(23 * 12 + 1)
     ]
@@ -434,7 +434,7 @@ def test_window_learning_handles_daylight_saving_transition() -> None:
 
 
 def test_power_model_excludes_transient_and_includes_low_stage():
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
     samples = [(start, 2612)]
     for index in range(100):
         power = 1250 if index < 53 else 2100 if index < 99 else 2150
@@ -449,7 +449,7 @@ def test_power_model_excludes_transient_and_includes_low_stage():
 
 
 def test_power_model_falls_back_when_heating_time_is_insufficient():
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
     samples = [(start + timedelta(minutes=5 * i), 1250) for i in range(25)]
     model = heating_power_model(samples, samples[-1][0], 3000, 300, None)
     assert model.status == "fallback_insufficient_heating_time"

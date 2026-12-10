@@ -5,8 +5,8 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
-import pytest
 from homeassistant.helpers.entity import EntityCategory
+import pytest
 
 from custom_components.energyadvisor.sensor.batterychargemodesensor import (
     MODE_TO_COMPACT,

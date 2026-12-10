@@ -5,17 +5,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-import json
-import logging
-import sys
 from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
 from pathlib import Path
+import sys
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable
-from unittest.mock import patch
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen

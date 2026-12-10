@@ -14,23 +14,23 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-import pytest
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.restore_state import RestoredExtraData
 from homeassistant.helpers.sun import get_astral_event_date
+import pytest
 
 from custom_components.energyadvisor.battery_planner import BatteryParams
 from custom_components.energyadvisor.const import (
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_DEGRADATION_COST,
-    CONF_BATTERY_SELL_MARGIN,
-    CONF_BATTERY_SELL_RESERVE_PCT,
     CONF_BATTERY_MAX_CHARGE_POWER_W,
     CONF_BATTERY_MAX_DISCHARGE_POWER_W,
     CONF_BATTERY_MAX_SOC_PCT,
     CONF_BATTERY_MIN_SOC_PCT,
     CONF_BATTERY_OPTIMIZATION_HORIZON_HOURS,
+    CONF_BATTERY_SELL_MARGIN,
+    CONF_BATTERY_SELL_RESERVE_PCT,
     CONF_BATTERY_SOC_ENTITY,
     CONF_EXCLUDE_FROM_RECORDING,
 )
@@ -195,7 +195,7 @@ def _all_day(_hass, event: str, day: datetime.date) -> datetime.datetime:
     hour, minute = (0, 0) if event == "sunrise" else (23, 59)
     return datetime.datetime(
         day.year, day.month, day.day, hour, minute, tzinfo=TEST_TIMEZONE
-    ).astimezone(datetime.timezone.utc)
+    ).astimezone(datetime.UTC)
 
 
 def _ts(rates: list[dict], index: int) -> float:
@@ -444,15 +444,13 @@ def test_the_current_slot_keeps_its_mode_until_it_ends(
 
 def test_the_current_slots_target_covers_only_the_time_that_is_left() -> None:
     rates = _rates([5.0, 5.0] + [1.0] * 10)
-    at = lambda seconds: build_schedule(  # noqa: E731
+    at = lambda seconds: build_schedule(
         _inputs(rates, soc=50.0, now=BASE + datetime.timedelta(seconds=seconds))
     )
 
     start, half, last = at(0), at(450), at(899)
 
-    targets = lambda schedule: [
-        m["target_soc"] for m in schedule.modes[:3]
-    ]  # noqa: E731
+    targets = lambda schedule: [m["target_soc"] for m in schedule.modes[:3]]
     assert targets(start) == [47, 44, 40]  # 46.7, 43.3 and 40.0 rounded up
     # The load of half a slot (1.67 %) is drawn from here; later slots follow.
     assert targets(half) == [49, 45, 42]  # 48.3, 45.0 and 41.7 rounded up
@@ -650,10 +648,10 @@ def test_all_slots_in_the_past_stay_standby() -> None:
 
 def test_repeated_hour_when_the_clocks_go_back_is_handled_by_timestamps() -> None:
     # 2026-10-25 02:00-03:00 happens twice (CEST, then CET).
-    start_utc = datetime.datetime(2026, 10, 24, 23, 0, tzinfo=datetime.timezone.utc)
+    start_utc = datetime.datetime(2026, 10, 24, 23, 0, tzinfo=datetime.UTC)
     costs = [3.0] * 4 + [0.1] * 4 + [3.0] * 4
     slots = _utc_slots(start_utc, costs)
-    now = datetime.datetime(2026, 10, 25, 1, 30, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 10, 25, 1, 30, tzinfo=datetime.UTC)
     now = now.astimezone(TEST_TIMEZONE)  # 02:30 CET, the second time
 
     schedule = build_schedule(ScheduleInputs(slots, PARAMS, 0.0, now))
@@ -666,13 +664,13 @@ def test_repeated_hour_when_the_clocks_go_back_is_handled_by_timestamps() -> Non
 
 
 def test_slot_that_ends_at_the_clock_change_keeps_its_real_length() -> None:
-    start_utc = datetime.datetime(2026, 10, 24, 23, 0, tzinfo=datetime.timezone.utc)
+    start_utc = datetime.datetime(2026, 10, 24, 23, 0, tzinfo=datetime.UTC)
     costs = [3.0] * 7 + [0.1, 5.0, 5.0, 5.0, 5.0]
     slots = _utc_slots(start_utc, costs)
     # Slot 7 is 02:45 CEST - 02:00 CET (wall clock goes backwards).
     assert slots[7].start.strftime("%H:%M") == "02:45"
     assert slots[7].end.strftime("%H:%M") == "02:00"
-    now = datetime.datetime(2026, 10, 25, 0, 45, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 10, 25, 0, 45, tzinfo=datetime.UTC)
 
     schedule = build_schedule(ScheduleInputs(slots, PARAMS, 0.0, now))
 
@@ -684,8 +682,8 @@ def test_slot_that_ends_at_the_clock_change_keeps_its_real_length() -> None:
     ("start_utc", "slot_count"),
     [
         # Local midnight of the day the clocks go forward (23 h) and back (25 h).
-        (datetime.datetime(2026, 3, 28, 23, 0, tzinfo=datetime.timezone.utc), 92),
-        (datetime.datetime(2026, 10, 24, 22, 0, tzinfo=datetime.timezone.utc), 100),
+        (datetime.datetime(2026, 3, 28, 23, 0, tzinfo=datetime.UTC), 92),
+        (datetime.datetime(2026, 10, 24, 22, 0, tzinfo=datetime.UTC), 100),
     ],
 )
 def test_clock_change_days_are_planned_up_to_their_last_slot(
@@ -1144,7 +1142,6 @@ def test_total_forecast_is_used_for_battery_planning(hass) -> None:
     forecast = [
         {
             "from": "2026-08-15T00:00",
-            "household_only": 1.0,
             "household_only": 1.0,
             "water_heater": 2.0,
             "central_heating": 3.0,
@@ -1609,7 +1606,7 @@ def test_the_snapshot_is_immutable_and_detached_from_its_sources(hass) -> None:
     assert inputs.slots[0].load_kw == 2.0
     for frozen in (inputs, inputs.slots[0], inputs.params):
         with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(frozen, "attribute", 0)
+            frozen.attribute = 0
     assert all(
         isinstance(value, (datetime.datetime, float))
         for slot in inputs.slots

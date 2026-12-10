@@ -759,7 +759,7 @@ def test_sell_is_limited_by_the_discharge_power_not_the_charge_power() -> None:
     result = plan_battery(slots, params, 95.0)
 
     drops = [95.0, *result.end_soc_pct]
-    steps = [(a - b) * 15.0 / 100.0 for a, b in zip(drops, drops[1:])]
+    steps = [(a - b) * 15.0 / 100.0 for a, b in itertools.pairwise(drops)]
     assert result.modes == [MODE_SELL] * 6
     assert steps == pytest.approx([0.5] * 6)
 

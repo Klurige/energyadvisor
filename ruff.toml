@@ -1,0 +1,14 @@
+# Lint settings. Black formats the code (see .githooks/pre-commit); ruff only
+# lints, using its default rule set.
+target-version = "py312"
+line-length = 88
+
+[lint]
+# error(..., exc_info=True) is kept: tests assert on logger.error, and the
+# exception text belongs in the one-line message Home Assistant's log shows.
+ignore = ["G201", "TRY401"]
+
+[lint.isort]
+known-first-party = ["custom_components", "tests"]
+force-sort-within-sections = true
+combine-as-imports = true

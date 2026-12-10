@@ -7,7 +7,7 @@ automations.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -106,7 +106,7 @@ class SolarForecastSensor(SensorEntity):
         """
         forecasts = self._coordinator.forecast
         local_tz = self._coordinator._local_tz
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.now(UTC)
         now_local = now_utc.astimezone(local_tz)
         today_local = now_local.date()
 

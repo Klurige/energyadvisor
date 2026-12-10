@@ -4,30 +4,32 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from homeassistant.helpers import config_validation as cv
 import pytest
 import voluptuous as vol
 import voluptuous_serialize
-from homeassistant.helpers import config_validation as cv
 
 from custom_components.energyadvisor import config_flow as config_flow_module
 from custom_components.energyadvisor.config_flow import (
     EnergyAdvisorFlowHandler,
     EnergyAdvisorOptionFlowHandler,
-    _parse_unit_of_measurement,
     _validate_nordpool_prices_sensor,
+)
+from custom_components.energyadvisor.config_flow_helpers import (
+    _parse_unit_of_measurement,
 )
 from custom_components.energyadvisor.const import (
     CONF_BATHROOM_HUMIDITY_ENTITY,
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_CHARGE_POWER_ENTITY,
     CONF_BATTERY_DEGRADATION_COST,
-    CONF_BATTERY_SELL_MARGIN,
-    CONF_BATTERY_SELL_RESERVE_PCT,
+    CONF_BATTERY_MAX_CHARGE_POWER_W,
     CONF_BATTERY_MAX_DISCHARGE_POWER_W,
     CONF_BATTERY_MAX_SOC_PCT,
-    CONF_BATTERY_MAX_CHARGE_POWER_W,
     CONF_BATTERY_MIN_SOC_PCT,
     CONF_BATTERY_OPTIMIZATION_HORIZON_HOURS,
+    CONF_BATTERY_SELL_MARGIN,
+    CONF_BATTERY_SELL_RESERVE_PCT,
     CONF_BATTERY_SOC_ENTITY,
     CONF_CENTRAL_HEATING_ACTIVE_ENTITY,
     CONF_CENTRAL_HEATING_POWER_ENTITY,
@@ -50,9 +52,9 @@ from custom_components.energyadvisor.const import (
     CONF_LOW_THRESHOLD,
     CONF_NORDPOOL_PRICES_SENSOR,
     CONF_OUTDOOR_TEMPERATURE_ENTITY,
-    CONF_POWER_ENTITY,
     CONF_POOL_PUMP_POWER_ENTITY,
     CONF_POOL_PUMP_POWER_W,
+    CONF_POWER_ENTITY,
     CONF_POWER_METER_CONSUMPTION,
     CONF_SUPPLIER_FIXED_CREDIT,
     CONF_SUPPLIER_FIXED_FEE,

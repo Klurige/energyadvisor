@@ -23,27 +23,27 @@ from custom_components.energyadvisor.performance import (
     battery_value,
     churn_metrics,
     day_bounds,
+    efficiency_fit,
     evaluate_day,
     export_loss,
     heater_cost,
     heater_runs,
-    efficiency_fit,
     hindsight_benchmark,
     price_capture,
 )
 from custom_components.energyadvisor.performance_config import (
     EvaluationSettings,
     settings_schema,
+    source_entities,
     sources_schema,
     weights_schema,
-    source_entities,
 )
 from custom_components.energyadvisor.performance_history import (
     build_evidence,
-    split_power_energy,
     counter_intervals,
-    statistic_intervals,
     integrate_energy,
+    split_power_energy,
+    statistic_intervals,
 )
 from custom_components.energyadvisor.services import async_setup_performance_service
 
@@ -101,43 +101,44 @@ target.async_extract_referenced_entity_ids.assert_called_once_with(hass, selecti
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 def slot(index=0, **changes):
-    values = dict(
-        start=START + index * 900,
-        end=START + (index + 1) * 900,
-        cost=1.0,
-        credit=0.5,
-        imported=0.25,
-        exported=0.0,
-        charged=0.0,
-        discharged=0.0,
-        solar=0.0,
-        load=0.25,
-        heater=0.0,
-        soc_start=5.0,
-        soc_end=5.0,
-        power_w=0.0,
-        mode="standby",
-        target_soc=5.0,
-    )
+    values = {
+        "start": START + index * 900,
+        "end": START + (index + 1) * 900,
+        "cost": 1.0,
+        "credit": 0.5,
+        "imported": 0.25,
+        "exported": 0.0,
+        "charged": 0.0,
+        "discharged": 0.0,
+        "solar": 0.0,
+        "load": 0.25,
+        "heater": 0.0,
+        "soc_start": 5.0,
+        "soc_end": 5.0,
+        "power_w": 0.0,
+        "mode": "standby",
+        "target_soc": 5.0,
+    }
     return ActualSlot(**{**values, **changes})
 
 
 def evidence(**changes):
-    values = dict(
-        day=DAY.isoformat(),
-        timezone="Europe/Stockholm",
-        slots=tuple(slot(i) for i in range(96)),
-        coverage={"import": {"coverage": 1.0}},
-        series={
+    values = {
+        "day": DAY.isoformat(),
+        "timezone": "Europe/Stockholm",
+        "slots": tuple(slot(i) for i in range(96)),
+        "coverage": {"import": {"coverage": 1.0}},
+        "series": {
             phase: (Interval(START, END, 10.0),)
             for phase in ("phase_1", "phase_2", "phase_3")
         },
-    )
+    }
     return DayEvidence(**{**values, **changes})
 
 
@@ -524,8 +525,8 @@ def test_heater_that_never_runs_is_not_a_not_applicable_component():
 
 @pytest.mark.parametrize("schema", [settings_schema, sources_schema, weights_schema])
 def test_evaluation_forms_serialize_for_home_assistant(schema):
-    import voluptuous_serialize
     from homeassistant.helpers import config_validation as cv
+    import voluptuous_serialize
 
     fields = voluptuous_serialize.convert(
         schema({}), custom_serializer=cv.custom_serializer
@@ -877,10 +878,11 @@ async def test_all_archived_requires_rescore_only():
 
 @pytest.mark.asyncio
 async def test_observer_counts_requests_but_does_not_call_control_services(hass):
+    from homeassistant.core import Event
+
     from custom_components.energyadvisor.coordinators.performance_coordinator import (
         PerformanceCoordinator,
     )
-    from homeassistant.core import Event
 
     price = SimpleNamespace(_rates=[], _currency="SEK")
     battery = SimpleNamespace(available=False)
@@ -1028,6 +1030,7 @@ def test_performance_sensor_exposes_overall_score_and_keeps_details_in_attribute
 ):
     from homeassistant.components.sensor import SensorStateClass
     from homeassistant.helpers.entity import EntityCategory
+
     from custom_components.energyadvisor.sensor.performance import (
         PerformanceSensor,
     )
@@ -1152,6 +1155,7 @@ async def test_performance_sensor_registers_with_initial_update_and_receives_rep
 ):
     from homeassistant.helpers.entity_component import EntityComponent
     from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     from custom_components.energyadvisor.coordinators.performance_coordinator import (
         PerformanceCoordinator,
     )
@@ -1191,13 +1195,14 @@ async def test_performance_sensor_registers_with_initial_update_and_receives_rep
 @pytest.mark.asyncio
 async def test_observer_setup_and_unload_leave_existing_sensor_values_untouched(hass):
     from pytest_homeassistant_custom_component.common import MockConfigEntry
+
     from custom_components.energyadvisor.coordinators.performance_coordinator import (
         PerformanceCoordinator,
     )
-    from custom_components.energyadvisor.sensor.price import PriceSensor
     from custom_components.energyadvisor.sensor.batterychargemodesensor import (
         BatteryChargeModeSensor,
     )
+    from custom_components.energyadvisor.sensor.price import PriceSensor
     from custom_components.energyadvisor.sensor.waterheaterschedulesensor import (
         WaterHeaterScheduleSensor,
     )
@@ -1231,6 +1236,7 @@ async def test_observer_setup_and_unload_leave_existing_sensor_values_untouched(
 @pytest.mark.asyncio
 async def test_archive_rescores_without_recorder_and_reports_missing_archive(hass):
     from homeassistant.exceptions import ServiceValidationError
+
     from custom_components.energyadvisor.coordinators.performance_coordinator import (
         PerformanceCoordinator,
     )
@@ -1328,6 +1334,7 @@ async def test_archive_rescores_without_recorder_and_reports_missing_archive(has
 
 def test_realistic_archive_size_and_threshold_rescore():
     import json
+
     from custom_components.energyadvisor.coordinators.performance_coordinator import (
         PerformanceCoordinator,
     )

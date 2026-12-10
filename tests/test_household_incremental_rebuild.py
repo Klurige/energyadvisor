@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,7 +19,6 @@ from custom_components.energyadvisor.coordinators.household_forecast_coordinator
 
 from .test_household_forecast_coordinator import _make_coordinator
 
-UTC = timezone.utc
 START = datetime(2026, 9, 3, 0, 0, tzinfo=UTC)
 STEP = timedelta(minutes=5)
 # Samples sit off the slot grid so intervals straddle slot boundaries.

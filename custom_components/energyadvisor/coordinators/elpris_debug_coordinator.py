@@ -14,13 +14,13 @@ Outputs:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Coroutine
+from datetime import date, datetime, timedelta
 import logging
 import re
-from datetime import date, datetime, timedelta
-from typing import Any, Callable, Coroutine
+from typing import Any
 
 import aiohttp
-
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession

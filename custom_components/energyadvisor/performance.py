@@ -6,16 +6,16 @@ Energy is AC-side kWh; SoC is stored energy, with symmetric conversion losses.
 
 from __future__ import annotations
 
-from bisect import bisect_right
 import base64
 import binascii
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 import json
 import math
 from statistics import mean
-from zoneinfo import ZoneInfo
 import zlib
+from zoneinfo import ZoneInfo
 
 from .performance_config import EvaluationSettings
 
@@ -62,7 +62,8 @@ def _unpack_rows(value: list | dict) -> list:
     except (KeyError, TypeError, binascii.Error, zlib.error, ValueError) as err:
         raise ValueError("Invalid compressed evidence array") from err
     if not isinstance(result, list):
-        raise ValueError("Invalid evidence array")
+        # Callers catch ValueError for every malformed archive.
+        raise ValueError("Invalid evidence array")  # noqa: TRY004
     return result
 
 
@@ -1009,7 +1010,7 @@ def peak_metrics(evidence: DayEvidence, settings: EvaluationSettings) -> dict:
             if peak["charge_known"]
             else None
         ),
-        "hour_start": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+        "hour_start": datetime.fromtimestamp(stamp, UTC).isoformat(),
     }
 
 

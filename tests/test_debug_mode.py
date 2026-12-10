@@ -4,13 +4,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-import pytest
-import voluptuous as vol
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
+import pytest
+import voluptuous as vol
 
 from custom_components.energyadvisor import (
     async_setup_entry as integration_async_setup_entry,
@@ -41,10 +40,10 @@ from custom_components.energyadvisor.sensor import (
 from custom_components.energyadvisor.sensor.batterychargemodesensor import (
     BatteryChargeModeSensor,
 )
-from custom_components.energyadvisor.sensor.compactlevels import CompactLevelsSensor
 from custom_components.energyadvisor.sensor.compactbatterymodes import (
     CompactBatteryModesSensor,
 )
+from custom_components.energyadvisor.sensor.compactlevels import CompactLevelsSensor
 from custom_components.energyadvisor.sensor.price import PriceSensor
 from custom_components.energyadvisor.services import (
     SERVICE_DEBUG_SELECT_DATE,

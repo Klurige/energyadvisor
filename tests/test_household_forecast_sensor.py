@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,11 +16,11 @@ from custom_components.energyadvisor.const import (
 from custom_components.energyadvisor.coordinators.household_forecast_coordinator import (
     FORECAST_SLOT_COUNT,
     SLOT_MINUTES,
-    HouseholdForecastCoordinator,
     STATIC_LOAD_FORECAST_KW,
     STATIC_LOAD_FORECAST_W,
     STATIC_REASON,
     STORE_MODE,
+    HouseholdForecastCoordinator,
 )
 from custom_components.energyadvisor.sensor.householdforecastsensor import (
     BaseLoadSensor,
@@ -173,7 +173,7 @@ def test_sensor_rounds_values_from_coordinator() -> None:
 def test_coordinator_exposes_static_placeholder_values() -> None:
     """The coordinator should expose a static value while learning is disabled."""
     coordinator = _make_coordinator()
-    fixed_now = datetime(2026, 9, 5, 18, 24, 12, tzinfo=timezone.utc)
+    fixed_now = datetime(2026, 9, 5, 18, 24, 12, tzinfo=UTC)
     with patch(
         "custom_components.energyadvisor.coordinators.household_forecast_coordinator.dt_util.now",
         return_value=fixed_now,
@@ -228,8 +228,8 @@ def test_coordinator_refresh_updates_generation_timestamp() -> None:
     with patch(
         "custom_components.energyadvisor.coordinators.household_forecast_coordinator.dt_util.now",
         side_effect=[
-            datetime(2026, 9, 5, 18, 24, 12, tzinfo=timezone.utc),
-            datetime(2026, 9, 5, 18, 25, 12, tzinfo=timezone.utc),
+            datetime(2026, 9, 5, 18, 24, 12, tzinfo=UTC),
+            datetime(2026, 9, 5, 18, 25, 12, tzinfo=UTC),
         ],
     ):
         coordinator = _make_coordinator()
