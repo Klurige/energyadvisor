@@ -111,3 +111,21 @@ def test_build_levels_payload_aggregates_from_existing_levels():
     )
 
     assert result["levels"] == "HM"
+
+
+async def test_store_data_function_runs_on_the_event_loop(hass):
+    """Store writes call the data function in an executor; it must run on the loop."""
+    import threading
+
+    from custom_components.energyadvisor.util import on_event_loop
+
+    threads = []
+
+    def data():
+        threads.append(threading.get_ident())
+        return {"samples": [1, 2, 3]}
+
+    wrapped = on_event_loop(hass, data)
+    assert await hass.async_add_executor_job(wrapped) == {"samples": [1, 2, 3]}
+    assert wrapped() == {"samples": [1, 2, 3]}
+    assert threads == [hass.loop_thread_id, hass.loop_thread_id]

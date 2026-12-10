@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
+import threading
 from typing import Any
+
+from homeassistant.core import HomeAssistant
+from homeassistant.util.async_ import run_callback_threadsafe
 
 LEVEL_TO_COMPACT = {
     "Low": "L",
@@ -125,3 +129,23 @@ def build_levels_payload_from_rates(
         "low_threshold": low_threshold,
         "high_threshold": high_threshold,
     }
+
+
+def on_event_loop[T](
+    hass: HomeAssistant, data_func: Callable[[], T]
+) -> Callable[[], T]:
+    """Wrap a Store data function so that it always runs on the event loop.
+
+    Store.async_delay_save calls the function in an executor thread when it
+    writes. A function that reads collections the event loop keeps changing
+    could then fail with "changed size during iteration" and the save would be
+    lost. From another thread the wrapper runs the function on the loop and
+    waits for its result.
+    """
+
+    def snapshot() -> T:
+        if threading.get_ident() == hass.loop_thread_id:
+            return data_func()
+        return run_callback_threadsafe(hass.loop, data_func).result()
+
+    return snapshot

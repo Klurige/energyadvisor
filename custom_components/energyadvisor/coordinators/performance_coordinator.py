@@ -66,6 +66,7 @@ from ..performance import (
 )
 from ..performance_config import PREFIX, EvaluationSettings, source_entities
 from ..performance_history import build_evidence, load_recorder
+from ..util import on_event_loop
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -285,7 +286,9 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
 
     def _schedule_save(self) -> None:
         if not self._stopping:
-            self._store.async_delay_save(self._storage_data, 10)
+            self._store.async_delay_save(
+                on_event_loop(self.hass, self._storage_data), 10
+            )
 
     def _storage_data(self) -> dict:
         # Evidence records are replaced, not mutated. Only containers and the
@@ -706,7 +709,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                         ).encode()
                     )
                     self._evidence_store.async_delay_save(
-                        lambda: dict(self._archives), 600
+                        on_event_loop(self.hass, lambda: dict(self._archives)), 600
                     )
                 elif result["status"] != "ok" and day.isoformat() not in self._archives:
                     result["status"] = "unrecoverable"

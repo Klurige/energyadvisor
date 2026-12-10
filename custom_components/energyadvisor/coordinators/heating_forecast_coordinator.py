@@ -63,6 +63,7 @@ from ..heating_model import (
     fit_heating_model,
     smooth_temperatures,
 )
+from ..util import on_event_loop
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -515,7 +516,9 @@ class HeatingForecastCoordinator:
     @callback
     def _handle_weather_capture(self, now: datetime) -> None:
         self._capture_weather_sample(dt_util.as_utc(now))
-        self._store.async_delay_save(self._store_data, STORE_SAVE_DELAY_SECONDS)
+        self._store.async_delay_save(
+            on_event_loop(self.hass, self._store_data), STORE_SAVE_DELAY_SECONDS
+        )
 
     @callback
     def _handle_quarter_hour(self, now: datetime) -> None:
@@ -714,7 +717,9 @@ class HeatingForecastCoordinator:
             self._model = model
             self._model_warnings = []
             _LOGGER.debug("Heating model trained: %s", model.as_dict())
-        self._store.async_delay_save(self._store_data, STORE_SAVE_DELAY_SECONDS)
+        self._store.async_delay_save(
+            on_event_loop(self.hass, self._store_data), STORE_SAVE_DELAY_SECONDS
+        )
 
     async def _async_fetch_weather_forecast(self, now_utc: datetime) -> None:
         entity_id = self._weather_entity

@@ -49,6 +49,7 @@ from ..const import (
     PREFERRED_SENSOR_ENTITY_IDS,
     build_sensor_unique_id,
 )
+from ..util import on_event_loop
 from ..water_heater_planner import (
     FULL_LEARNED_SAMPLES,
     PLANNING_HOUR,
@@ -670,7 +671,8 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
     def _schedule_samples_save(self) -> None:
         if self._samples_store is not None:
             self._samples_store.async_delay_save(
-                self._samples_store_data, SAMPLES_SAVE_DELAY_S
+                on_event_loop(self.hass, self._samples_store_data),
+                SAMPLES_SAVE_DELAY_S,
             )
 
     @property
