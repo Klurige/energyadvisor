@@ -1,7 +1,7 @@
 """Performance accounting, physical benchmark and evidence reconstruction."""
 
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import logging
 from pathlib import Path
 import subprocess
@@ -1750,4 +1750,39 @@ async def test_unexpected_error_on_one_day_does_not_stop_the_others(hass, freeze
         coordinator._rescore_outdated = AsyncMock()
         await coordinator._catch_up()
     assert len(evaluated) >= 30  # every day of the window, despite the first error
+    await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_and_unrelated_automations_do_not_rewrite_the_store(hass):
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+
+    coordinator = PerformanceCoordinator(
+        hass,
+        SimpleNamespace(options={}, entry_id="test"),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+    )
+    coordinator._capture_plans = MagicMock()
+    coordinator._store = MagicMock(async_save=AsyncMock())
+    start = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    for minute in range(30):
+        coordinator._heartbeat(start + timedelta(minutes=minute))
+    delays = {
+        call.args[1] for call in coordinator._store.async_delay_save.call_args_list
+    }
+    assert min(delays) >= 600  # minutes, not seconds
+
+    coordinator._store.reset_mock()
+    coordinator._automation_triggered(
+        SimpleNamespace(
+            data={"entity_id": "automation.lights"},
+            context=SimpleNamespace(id="c1"),
+        )
+    )
+    coordinator._store.async_delay_save.assert_not_called()
     await coordinator.async_shutdown()

@@ -84,6 +84,11 @@ EVIDENCE_DAYS = 35
 RESULT_DAYS = 400
 
 
+SAVE_DELAY_S = 10
+HEARTBEAT_SAVE_DELAY_S = 900
+PRUNE_INTERVAL_S = 3600
+
+
 class PerformanceCoordinator(DataUpdateCoordinator[dict]):
     """Observe plans and HA events without issuing any equipment commands."""
 
@@ -126,6 +131,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         self._tasks: set[asyncio.Task] = set()
         self._stopping = False
         self._capture_start: float | None = None
+        self._last_prune: float | None = None
 
     async def async_setup(self) -> None:
         restored = await self._store.async_load()
@@ -215,6 +221,13 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             self._state["capture_segments"].append([stamp, stamp])
         self._state["capture_segments"][-1][1] = stamp
         self._capture_plans()
+        # The heartbeat runs every minute. Pruning and saving that often
+        # rewrote the whole store each minute; a lost heartbeat only shortens
+        # the recorded uptime, and shutdown saves everything.
+        if self._last_prune is not None and stamp - self._last_prune < PRUNE_INTERVAL_S:
+            self._schedule_save(HEARTBEAT_SAVE_DELAY_S)
+            return
+        self._last_prune = stamp
         cutoff = stamp - EVIDENCE_DAYS * 86400
         for key in ("prices", "battery_plans", "heater_plans"):
             self._state[key] = {
@@ -227,7 +240,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             row for row in self._state["capture_segments"] if row[1] >= cutoff
         ]
         self._state["contexts"] = dict(list(self._state["contexts"].items())[-20000:])
-        self._schedule_save()
+        self._schedule_save(HEARTBEAT_SAVE_DELAY_S)
 
     @callback
     def _capture_plans(self) -> None:
@@ -284,10 +297,11 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             }
         self._schedule_save()
 
-    def _schedule_save(self) -> None:
+    def _schedule_save(self, delay: float = SAVE_DELAY_S) -> None:
+        """Save within delay seconds; an earlier pending save is kept."""
         if not self._stopping:
             self._store.async_delay_save(
-                on_event_loop(self.hass, self._storage_data), 10
+                on_event_loop(self.hass, self._storage_data), delay
             )
 
     def _storage_data(self) -> dict:
@@ -311,6 +325,8 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
             self._state["contexts"][event.context.id] = "phase_guard"
         elif entity in self.entry.options.get(PREFIX + "controller_automations", []):
             self._state["contexts"][event.context.id] = "controller"
+        else:
+            return
         self._schedule_save()
 
     @callback
