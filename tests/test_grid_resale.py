@@ -1136,3 +1136,30 @@ def test_backup_gate_resumes_only_for_its_own_token():
     assert not gate.paused
     gate.resume(token)  # stale token does nothing
     assert not gate.paused
+
+
+def test_sensor_writes_volatile_only_changes_at_most_every_15_minutes(freezer):
+    coordinator = SimpleNamespace(
+        data={"eligible_export_kwh": 1.0, "interval_count": 1, "tax_year": 2026},
+        last_update_success=True,
+        sources_configured=True,
+    )
+    sensor = GridResaleSensor(
+        SimpleNamespace(entry_id="e", unique_id="u"), {}, coordinator
+    )
+    sensor.async_write_ha_state = MagicMock()
+
+    sensor._handle_coordinator_update()
+    coordinator.data = {**coordinator.data, "interval_count": 2}
+    sensor._handle_coordinator_update()
+    assert sensor.async_write_ha_state.call_count == 1
+
+    coordinator.data = {**coordinator.data, "eligible_export_kwh": 1.5}
+    sensor._handle_coordinator_update()
+    assert sensor.async_write_ha_state.call_count == 2
+
+    freezer.tick(15 * 60)
+    coordinator.data = {**coordinator.data, "interval_count": 3}
+    sensor._handle_coordinator_update()
+    assert sensor.async_write_ha_state.call_count == 3
+    assert "interval_count" in GridResaleSensor._unrecorded_attributes

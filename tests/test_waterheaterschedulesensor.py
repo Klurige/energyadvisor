@@ -581,3 +581,21 @@ async def test_unavailable_learning_sensors_keep_the_plan_and_state(
         in sensor.diagnostic_attributes["missing_config"]
     )
     await _remove(sensor)
+
+
+def test_diagnostics_sensor_writes_only_when_a_diagnostic_changes(freezer):
+    schedule_sensor, entry = _schedule_sensor()
+    diagnostics_sensor = WaterHeaterDiagnosticsSensor(entry, None, schedule_sensor)
+    diagnostics_sensor.async_write_ha_state = MagicMock()
+    schedule_sensor.async_write_ha_state = MagicMock()
+    schedule_sensor.async_add_update_listener(diagnostics_sensor._handle_update)
+
+    schedule_sensor._refresh_state_only()
+    freezer.tick(60)  # only "updated_at" differs
+    schedule_sensor._refresh_state_only()
+    assert diagnostics_sensor.async_write_ha_state.call_count == 1
+
+    schedule_sensor._required_runtime_hours = 2.5
+    schedule_sensor._refresh_state_only()
+    assert diagnostics_sensor.async_write_ha_state.call_count == 2
+    assert diagnostics_sensor.extra_state_attributes["required_runtime_hours"] == 2.5

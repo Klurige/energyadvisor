@@ -1063,6 +1063,8 @@ class WaterHeaterDiagnosticsSensor(SensorEntity):
         self._attr_exclude_from_recording = entry.options.get(
             CONF_EXCLUDE_FROM_RECORDING, True
         )
+        self._attributes: dict[str, Any] | None = None
+        self._written: tuple[Any, ...] | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -1082,8 +1084,26 @@ class WaterHeaterDiagnosticsSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return all water-heater diagnostics."""
-        return self._schedule_sensor.diagnostic_attributes
+        if self._attributes is None:
+            self._attributes = self._schedule_sensor.diagnostic_attributes
+        return self._attributes
 
     @callback
     def _handle_update(self) -> None:
+        """Write the state only when a diagnostic changed.
+
+        The schedule sensor notifies on every power reading. Writing each time
+        stored a new recorder row per reading, since "updated_at" always
+        differs; it now tells when the diagnostics last changed.
+        """
+        attributes = self._schedule_sensor.diagnostic_attributes
+        written = (
+            self.available,
+            self.native_value,
+            {key: value for key, value in attributes.items() if key != "updated_at"},
+        )
+        if written == self._written:
+            return
+        self._written = written
+        self._attributes = attributes
         self.async_write_ha_state()
