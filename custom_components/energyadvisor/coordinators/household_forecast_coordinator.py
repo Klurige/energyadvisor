@@ -817,22 +817,9 @@ class HouseholdForecastCoordinator:
             "CREATE INDEX IF NOT EXISTS idx_raw_samples_sensor_ts "
             "ON raw_samples(sensor_key, ts_utc DESC)"
         )
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS interval_energy (
-                ts_from_utc TEXT NOT NULL,
-                ts_to_utc TEXT NOT NULL,
-                sensor_key TEXT NOT NULL,
-                delta_kwh REAL NOT NULL,
-                interval_sec INTEGER NOT NULL,
-                interval_kw REAL NOT NULL,
-                quality TEXT NOT NULL,
-                PRIMARY KEY (ts_from_utc, sensor_key)
-            )
-            """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_interval_energy_sensor_to "
-            "ON interval_energy(sensor_key, ts_to_utc DESC)"
-        )
+        # Interval energy was stored here but never read; the rebuild derives
+        # it from raw_samples each time. Dropping it halves sample writes.
+        conn.execute("DROP TABLE IF EXISTS interval_energy")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS raw_events (
                 ts_utc TEXT NOT NULL,
@@ -1056,7 +1043,6 @@ class HouseholdForecastCoordinator:
             now_utc - timedelta(days=FORECAST_RUN_RETENTION_DAYS)
         )
         db.execute("DELETE FROM raw_samples WHERE ts_utc < ?", (raw_cutoff,))
-        db.execute("DELETE FROM interval_energy WHERE ts_to_utc < ?", (raw_cutoff,))
         db.execute("DELETE FROM raw_events WHERE ts_utc < ?", (raw_cutoff,))
         db.execute("DELETE FROM slot_rows WHERE slot_start_utc < ?", (slot_cutoff,))
         db.execute(
@@ -1093,10 +1079,6 @@ class HouseholdForecastCoordinator:
             )
             db.execute(
                 "DELETE FROM raw_samples WHERE sensor_key = ?",
-                (CONF_POWER_METER_CONSUMPTION,),
-            )
-            db.execute(
-                "DELETE FROM interval_energy WHERE sensor_key = ?",
                 (CONF_POWER_METER_CONSUMPTION,),
             )
             db.execute("DELETE FROM slot_rows")
@@ -2708,31 +2690,6 @@ class HouseholdForecastCoordinator:
             merged_slots.append(dict(slot))
         return merged_slots
 
-    def _persist_interval_energy_rows_sync(
-        self, interval_rows: list[_IntervalEnergyRow]
-    ) -> None:
-        """Store the rebuilt interval-energy rows in SQLite."""
-        if not interval_rows:
-            return
-        db = self._ensure_db()
-        db.executemany(
-            "INSERT OR REPLACE INTO interval_energy "
-            "(ts_from_utc, ts_to_utc, sensor_key, delta_kwh, interval_sec, "
-            "interval_kw, quality) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    self._format_utc_timestamp(row.ts_from_utc),
-                    self._format_utc_timestamp(row.ts_to_utc),
-                    CONF_POWER_METER_CONSUMPTION,
-                    row.delta_kwh,
-                    row.interval_sec,
-                    row.interval_kw,
-                    row.quality,
-                )
-                for row in interval_rows
-            ],
-        )
-
     def _create_slot_accumulators(
         self,
         rebuild_start_slot_utc: datetime,
@@ -2955,7 +2912,6 @@ class HouseholdForecastCoordinator:
         appliance_rows = self._build_appliance_subtraction_rows_sync(since_utc)
 
         if interval_rows:
-            self._persist_interval_energy_rows_sync(interval_rows)
             latest_closed_slot_utc = self._floor_to_slot_start_utc(now_utc) - timedelta(
                 minutes=SLOT_MINUTES
             )

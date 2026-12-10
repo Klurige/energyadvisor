@@ -67,6 +67,13 @@ def _make_coordinator(
     return HouseholdForecastCoordinator(hass, entry), hass
 
 
+def _meter_intervals(coordinator):
+    """The meter intervals the rebuild derives from the stored raw samples."""
+    return coordinator._build_interval_energy_rows(
+        coordinator._load_meter_samples_sync()
+    )
+
+
 _COORDINATOR_MODULE = (
     "custom_components.energyadvisor.coordinators.household_forecast_coordinator"
 )
@@ -299,7 +306,6 @@ async def test_coordinator_creates_sqlite_schema_and_capture_targets(
         }
         assert {
             "raw_samples",
-            "interval_energy",
             "raw_events",
             "slot_rows",
             "forecast_runs",
@@ -633,19 +639,16 @@ async def test_coordinator_finalizes_interval_energy_and_slot_rows(
         datetime(2026, 9, 5, 12, 30, tzinfo=UTC)
     )
 
+    interval_rows = _meter_intervals(coordinator)
+    assert len(interval_rows) == 1
+    assert interval_rows[0].ts_from_utc == first_ts
+    assert interval_rows[0].ts_to_utc == second_ts
+    assert interval_rows[0].delta_kwh == pytest.approx(0.25)
+    assert interval_rows[0].interval_sec == 600
+    assert interval_rows[0].interval_kw == pytest.approx(1.5)
+    assert interval_rows[0].quality == "sparse_gap"
+
     with sqlite3.connect(coordinator._db_path()) as conn:
-        interval_rows = conn.execute(
-            "SELECT ts_from_utc, ts_to_utc, delta_kwh, interval_sec, interval_kw, quality "
-            "FROM interval_energy WHERE sensor_key = ? ORDER BY ts_from_utc",
-            (CONF_POWER_METER_CONSUMPTION,),
-        ).fetchall()
-        assert len(interval_rows) == 1
-        assert interval_rows[0][0] == first_ts.isoformat(timespec="seconds")
-        assert interval_rows[0][1] == second_ts.isoformat(timespec="seconds")
-        assert interval_rows[0][2] == pytest.approx(0.25)
-        assert interval_rows[0][3] == 600
-        assert interval_rows[0][4] == pytest.approx(1.5)
-        assert interval_rows[0][5] == "sparse_gap"
 
         slot_rows = conn.execute(
             "SELECT slot_start_utc, slot_energy_kwh, load_kw, sample_count, "
@@ -906,14 +909,8 @@ async def test_coordinator_marks_sparse_interval_quality(tmp_path: Path) -> None
         datetime(2026, 9, 5, 12, 15, tzinfo=UTC)
     )
 
+    assert _meter_intervals(coordinator)[0].quality == "sparse_gap"
     with sqlite3.connect(coordinator._db_path()) as conn:
-        assert (
-            conn.execute(
-                "SELECT quality FROM interval_energy WHERE sensor_key = ?",
-                (CONF_POWER_METER_CONSUMPTION,),
-            ).fetchone()[0]
-            == "sparse_gap"
-        )
 
         slot_row = conn.execute(
             "SELECT slot_energy_kwh, load_kw, sample_count, quality_score, "
@@ -1503,7 +1500,6 @@ async def test_coordinator_prunes_aged_rows(tmp_path: Path) -> None:
     db = coordinator._ensure_db()
     db.execute("DELETE FROM raw_samples")
     db.execute("DELETE FROM raw_events")
-    db.execute("DELETE FROM interval_energy")
     db.execute("DELETE FROM slot_rows")
     db.execute("DELETE FROM forecast_runs")
     db.commit()
@@ -1542,34 +1538,6 @@ async def test_coordinator_prunes_aged_rows(tmp_path: Path) -> None:
                 "ok",
             ),
         ],
-    )
-    db.execute(
-        "INSERT OR REPLACE INTO interval_energy "
-        "(ts_from_utc, ts_to_utc, sensor_key, delta_kwh, interval_sec, interval_kw, quality) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            old_raw.isoformat(timespec="seconds"),
-            old_raw.isoformat(timespec="seconds"),
-            "test_old_interval",
-            1.0,
-            60,
-            60.0,
-            "ok",
-        ),
-    )
-    db.execute(
-        "INSERT OR REPLACE INTO interval_energy "
-        "(ts_from_utc, ts_to_utc, sensor_key, delta_kwh, interval_sec, interval_kw, quality) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            recent_raw.isoformat(timespec="seconds"),
-            recent_raw.isoformat(timespec="seconds"),
-            "test_recent_interval",
-            2.0,
-            60,
-            120.0,
-            "ok",
-        ),
     )
     db.execute(
         "INSERT OR REPLACE INTO slot_rows "
@@ -1622,7 +1590,6 @@ async def test_coordinator_prunes_aged_rows(tmp_path: Path) -> None:
     with sqlite3.connect(coordinator._db_path()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM raw_samples").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM interval_energy").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM slot_rows").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 1
         assert conn.execute(
@@ -1678,8 +1645,8 @@ async def test_coordinator_drops_implausible_counter_jump(tmp_path: Path) -> Non
     assert await coordinator._async_finalize_history(now)
 
     with sqlite3.connect(coordinator._db_path()) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM interval_energy").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM slot_rows").fetchone()[0] == 0
+    assert _meter_intervals(coordinator) == []
     assert "invalid_sample_dropped" in coordinator._active_quality_warning_codes(now)
 
 
@@ -1939,7 +1906,6 @@ async def test_coordinator_discards_meter_history_when_meter_entity_changes(
 
     moment = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
     ts = moment.isoformat(timespec="seconds")
-    ts_end = (moment + timedelta(minutes=10)).isoformat(timespec="seconds")
     db.executemany(
         "INSERT OR REPLACE INTO raw_samples "
         "(ts_utc, sensor_key, value, unit, quality) VALUES (?, ?, ?, ?, ?)",
@@ -1952,12 +1918,6 @@ async def test_coordinator_discards_meter_history_when_meter_entity_changes(
         "INSERT OR REPLACE INTO raw_events "
         "(ts_utc, event_key, state_num, state_text, quality) VALUES (?, ?, ?, ?, ?)",
         (ts, CONF_WATER_HEATER_ACTIVE_ENTITY, 1.0, "on", "ok"),
-    )
-    db.execute(
-        "INSERT OR REPLACE INTO interval_energy "
-        "(ts_from_utc, ts_to_utc, sensor_key, delta_kwh, interval_sec, "
-        "interval_kw, quality) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (ts, ts_end, CONF_POWER_METER_CONSUMPTION, 1.0, 600, 6.0, "ok"),
     )
     _insert_slot_row(db, moment, 1.0)
     db.execute(
@@ -1982,7 +1942,6 @@ async def test_coordinator_discards_meter_history_when_meter_entity_changes(
 
     with sqlite3.connect(swapped._db_path()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM slot_rows").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM interval_energy").fetchone()[0] == 0
         assert [
             row[0] for row in conn.execute("SELECT sensor_key FROM raw_samples")
         ] == [CONF_WATER_HEATER_POWER_ENTITY]
@@ -2026,3 +1985,31 @@ async def test_coordinator_keeps_history_when_meter_entity_was_never_recorded(
         ).fetchone()[0]
         == "sensor.household_meter"
     )
+
+
+async def test_setup_drops_the_unread_interval_energy_table(tmp_path: Path) -> None:
+    coordinator, _hass = _make_coordinator(tmp_path)
+    db_path = Path(coordinator._db_path())
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE interval_energy (ts_from_utc TEXT NOT NULL, "
+            "ts_to_utc TEXT NOT NULL, sensor_key TEXT NOT NULL, delta_kwh REAL "
+            "NOT NULL, interval_sec INTEGER NOT NULL, interval_kw REAL NOT NULL, "
+            "quality TEXT NOT NULL, PRIMARY KEY (ts_from_utc, sensor_key))"
+        )
+
+    await _setup_coordinator(coordinator)
+    first = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+    await _capture_meter(coordinator, "1.0", "kWh", first)
+    await _capture_meter(coordinator, "1.1", "kWh", first + timedelta(minutes=5))
+    assert await coordinator._async_finalize_history(first + timedelta(minutes=15))
+
+    with sqlite3.connect(db_path) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    assert "interval_energy" not in tables
+    assert len(_meter_intervals(coordinator)) == 1
+    await coordinator.async_shutdown()
