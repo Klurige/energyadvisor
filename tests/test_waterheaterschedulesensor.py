@@ -557,3 +557,27 @@ async def test_plan_short_of_prices_is_completed_when_later_prices_arrive(
     await hass.async_block_till_done()
     assert sensor._plan is plan
     await _remove(sensor)
+
+
+async def test_unavailable_learning_sensors_keep_the_plan_and_state(
+    hass, freezer
+) -> None:
+    freezer.move_to(_local(2026, 3, 2, 2, 0))
+    sensor = _live_sensor(hass, _window_rates(_local(2026, 3, 1, 20, 0)))
+    await _add(hass, sensor)
+    plan = sensor._plan
+    assert sensor.available and sensor._state == "on"
+
+    hass.states.async_set(POWER_ENTITY, "unavailable")
+    hass.states.async_set(HUMIDITY_ENTITY, "unavailable")
+    sensor._handle_periodic_refresh(dt_util.now())
+    await hass.async_block_till_done()
+
+    assert sensor._plan is plan
+    assert sensor.available and sensor._state == "on"
+    # Diagnostics still say which learning sensor is down.
+    assert (
+        f"{CONF_BATHROOM_HUMIDITY_ENTITY}_unavailable"
+        in sensor.diagnostic_attributes["missing_config"]
+    )
+    await _remove(sensor)

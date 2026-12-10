@@ -335,7 +335,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
     def available(self) -> bool:
         plan = self._plan
         return (
-            not self._missing_requirements()
+            self._is_config_complete
             and plan is not None
             and not (
                 not plan.selected_slots
@@ -564,9 +564,15 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
 
     @property
     def _is_config_complete(self) -> bool:
-        return not self._missing_requirements()
+        """Return whether everything needed to plan is configured.
 
-    def _missing_requirements(self) -> list[str]:
+        The power and humidity sensors only feed learning: while one is
+        unavailable its samples are recorded as invalid, and the plan and
+        the schedule state carry on.
+        """
+        return not self._missing_requirements(include_unavailable=False)
+
+    def _missing_requirements(self, *, include_unavailable: bool = True) -> list[str]:
         options = self._entry.options
         missing: list[str] = []
 
@@ -583,6 +589,8 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             missing.append(CONF_WATER_HEATER_POWER_W)
         if max_hours in (None, ""):
             missing.append(CONF_WATER_HEATER_MAX_HOURS)
+        if not include_unavailable:
+            return missing
 
         if power_entity:
             state = self.hass.states.get(power_entity)
