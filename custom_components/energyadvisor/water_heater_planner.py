@@ -993,12 +993,16 @@ def build_schedule_plan(
     rated_power_kw: float,
     raw_price_slots: list[dict],
     tz_name: str,
+    fixed_slots: Sequence[PlannedSlot] = (),
 ) -> SchedulePlan:
     """Create the fixed cheapest ON-slot plan for the current planning window.
 
     Slots that have already ended at ``now_local`` are never selected, so a
     plan made in the middle of a window (for example after a restart) only
     uses the time that is left.
+
+    ``fixed_slots`` are slots of an earlier plan for this window that have
+    already started; they are kept and count toward the required runtime.
     """
     today_2000 = datetime.combine(
         now_local.date(), time(PLANNING_HOUR, 0), tzinfo=now_local.tzinfo
@@ -1016,6 +1020,13 @@ def build_schedule_plan(
     runtime_capped = required_slots > max_slots
     target_slots = min(required_slots, max_slots)
 
+    fixed = [
+        slot
+        for slot in fixed_slots
+        if window_start.timestamp() <= slot.start.timestamp()
+        and slot.end.timestamp() <= window_end.timestamp()
+    ]
+    fixed_starts = {slot.start.timestamp() for slot in fixed}
     eligible: list[PlannedSlot] = []
     for slot in raw_price_slots:
         extracted = _extract_price_slot(
@@ -1024,18 +1035,28 @@ def build_schedule_plan(
             window_start=window_start,
             window_end=window_end,
         )
-        if extracted is not None and extracted.end > now_local:
+        if (
+            extracted is not None
+            and extracted.end > now_local
+            and extracted.start.timestamp() not in fixed_starts
+        ):
             eligible.append(extracted)
 
     eligible.sort(key=lambda slot: (slot.cost, slot.start))
-    selected = tuple(sorted(eligible[:target_slots], key=lambda slot: slot.start))
+    fixed = fixed[:target_slots]
+    selected = tuple(
+        sorted(
+            fixed + eligible[: max(0, target_slots - len(fixed))],
+            key=lambda slot: slot.start.timestamp(),
+        )
+    )
 
     incomplete_reason: str | None = None
     complete = True
     if runtime_capped:
         complete = False
         incomplete_reason = "runtime_capped"
-    if len(eligible) < target_slots:
+    if len(fixed) + len(eligible) < target_slots:
         complete = False
         incomplete_reason = "insufficient_slots"
 

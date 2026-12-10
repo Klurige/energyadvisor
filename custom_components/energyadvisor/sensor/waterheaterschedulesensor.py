@@ -147,6 +147,8 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         self._attr_unique_id = build_sensor_unique_id(entry, description.key)
 
         self._plan: SchedulePlan | None = None
+        # End of the latest price known when the plan was made; None if unknown.
+        self._plan_prices_end_ts: float | None = None
         self._observations: list[DailyObservation] = []
         self._thresholds: ThresholdResult = derive_thresholds([])
         self._required_runtime_hours: float = 0.0
@@ -285,16 +287,30 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         """Return whether there is no usable plan for the current window.
 
         A plan whose window has ended is replaced (for example when Home
-        Assistant was down at the planning hour). A plan that selected nothing
-        because no prices were known yet is retried, since nothing of it has
-        run. A plan with selected slots stays fixed until its window ends.
+        Assistant was down at the planning hour). A plan that is short of
+        slots because prices were missing is made again once later prices are
+        known; slots of it that have started are kept. A complete plan stays
+        fixed until its window ends, so new prices never move it.
         """
         plan = self._plan
         if plan is None or now >= plan.window_end:
             return True
-        return (
-            not plan.selected_slots and plan.incomplete_reason == "insufficient_slots"
+        if plan.incomplete_reason != "insufficient_slots":
+            return False
+        if not plan.selected_slots:
+            return True
+        prices_end = self._latest_price_end_ts()
+        return prices_end is not None and (
+            self._plan_prices_end_ts is None or prices_end > self._plan_prices_end_ts
         )
+
+    def _latest_price_end_ts(self) -> float | None:
+        ends = [
+            rate["end"].timestamp()
+            for rate in self._price_sensor._rates
+            if isinstance(rate.get("end"), datetime)
+        ]
+        return max(ends, default=None)
 
     @callback
     def _request_plan_if_needed(self) -> None:
@@ -795,6 +811,17 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             )
 
         rates = list(self._price_sensor._rates)
+        previous = self._plan
+        fixed_slots = (
+            [
+                slot
+                for slot in previous.selected_slots
+                if slot.start.timestamp() <= now.timestamp()
+            ]
+            if previous is not None and now < previous.window_end
+            else []
+        )
+        prices_end = self._latest_price_end_ts()
         plan = build_schedule_plan(
             now_local=now,
             today_category=category,
@@ -804,6 +831,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
             rated_power_kw=power_w / 1000.0,
             raw_price_slots=rates,
             tz_name=self.hass.config.time_zone,
+            fixed_slots=fixed_slots,
         )
 
         adequacy, adequacy_evidence = compute_max_hours_adequacy(
@@ -811,6 +839,7 @@ class WaterHeaterScheduleSensor(RestoreEntity, BinarySensorEntity):
         )
 
         self._plan = plan
+        self._plan_prices_end_ts = prices_end
         self._remember_plan(plan)
         self._schedule_samples_save()
         self._effective_max_hours = max_hours

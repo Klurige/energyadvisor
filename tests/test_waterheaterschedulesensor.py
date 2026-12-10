@@ -524,3 +524,36 @@ def test_expired_and_out_of_order_power_samples_are_dropped() -> None:
     sensor._add_power_sample(start + SAMPLE_RETENTION + timedelta(hours=12), 4.0)
 
     assert [value for _ts, value in sensor._power_samples] == [2.0, 4.0]
+
+
+async def test_plan_short_of_prices_is_completed_when_later_prices_arrive(
+    hass, freezer
+) -> None:
+    freezer.move_to(_local(2026, 3, 1, 20, 0))
+    all_rates = _window_rates(_local(2026, 3, 1, 20, 0))
+    sensor = _live_sensor(hass, all_rates[:16])  # 20:00-24:00 only
+    await _add(hass, sensor)
+    early = sensor._plan
+    assert early.incomplete_reason == "insufficient_slots"
+    assert len(early.selected_slots) == 16
+
+    freezer.move_to(_local(2026, 3, 1, 21, 5))
+    sensor._price_sensor._rates = all_rates
+    price_listener = sensor._price_sensor.async_add_update_listener.call_args.args[0]
+    price_listener()
+    await hass.async_block_till_done()
+
+    plan = sensor._plan
+    assert plan is not early
+    assert plan.complete
+    assert len(plan.selected_slots) == 24
+    started = [s for s in early.selected_slots if s.start <= _local(2026, 3, 1, 21, 5)]
+    assert len(started) == 5
+    assert set(started) <= set(plan.selected_slots)
+
+    # A complete plan stays fixed when prices change again.
+    sensor._price_sensor._rates = [{**rate, "cost": 1.0} for rate in all_rates]
+    price_listener()
+    await hass.async_block_till_done()
+    assert sensor._plan is plan
+    await _remove(sensor)
