@@ -116,6 +116,8 @@ def _form_value(data: dict[str, Any], key: str) -> Any:
 
 class EnergyAdvisorFlowHandler(ConfigFlow, domain=DOMAIN):
     VERSION = 2
+    # Minor version 2: entity IDs were renamed to the preferred IDs once.
+    MINOR_VERSION = 2
 
     def __init__(self):
         self.data = {}

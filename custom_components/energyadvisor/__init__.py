@@ -76,6 +76,13 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         LOGGER.info("Migration to version 2 complete")
 
+    if entry.version == 2 and entry.minor_version < 2:
+        # Rename entities to the preferred IDs once. Doing it on every setup
+        # undid renames made by the user. A future change of the preferred IDs
+        # needs another minor version.
+        await _async_migrate_entity_registry(hass, entry, rename_entity_ids=True)
+        hass.config_entries.async_update_entry(entry, minor_version=2)
+
     return True
 
 
@@ -101,9 +108,13 @@ def _registry_entry_sensor_key(entity_entry: er.RegistryEntry) -> str | None:
 
 
 async def _async_migrate_entity_registry(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: ConfigEntry, *, rename_entity_ids: bool = True
 ) -> None:
-    """Align entity IDs with the preferred names and stabilize unique IDs."""
+    """Stabilize unique IDs, remove retired entities, and optionally rename.
+
+    With rename_entity_ids, entity IDs are aligned with the preferred names;
+    that only runs from the config-entry migration so user renames survive.
+    """
     registry = er.async_get(hass)
 
     @callback
@@ -120,7 +131,7 @@ async def _async_migrate_entity_registry(
 
         preferred_entity_id = PREFERRED_SENSOR_ENTITY_IDS[sensor_key]
         entity_id_owner = registry.async_get(preferred_entity_id)
-        if entity_entry.entity_id != preferred_entity_id:
+        if rename_entity_ids and entity_entry.entity_id != preferred_entity_id:
             if entity_id_owner is None or entity_id_owner.id == entity_entry.id:
                 updates["new_entity_id"] = preferred_entity_id
             else:
@@ -207,7 +218,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if "energyadvisor_grid_resale_http" not in hass.data:
         hass.http.register_view(GridResaleExportView(hass))
         hass.data["energyadvisor_grid_resale_http"] = True
-    await _async_migrate_entity_registry(hass, entry)
+    await _async_migrate_entity_registry(hass, entry, rename_entity_ids=False)
 
     # The binary schedule entity is created by the sensor platform and shared
     # with its diagnostics sensor, so set up the platforms in dependency order.

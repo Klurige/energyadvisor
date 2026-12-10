@@ -357,7 +357,7 @@ async def test_async_setup_entry_stores_runtime_data_and_registers_reload_listen
 
     mock_services.assert_called_once_with(hass)
     hass.http.register_view.assert_called_once()
-    mock_migrate.assert_awaited_once_with(hass, entry)
+    mock_migrate.assert_awaited_once_with(hass, entry, rename_entity_ids=False)
     assert hass.config_entries.async_forward_entry_setups.await_args_list == [
         call(entry, [Platform.SENSOR]),
         call(entry, [Platform.BINARY_SENSOR]),
@@ -408,3 +408,35 @@ async def test_setup_retries_when_nord_pool_entry_cannot_be_resolved(hass):
 
     assert entry.state is ConfigEntryState.SETUP_RETRY
     forward.assert_not_awaited()
+
+
+async def test_entity_ids_are_renamed_once_and_user_renames_survive_setup(hass):
+    from custom_components.energyadvisor import async_migrate_entry
+
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id="prices", version=2, minor_version=1
+    )
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    created = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        build_sensor_unique_id(entry, "price"),
+        config_entry=entry,
+        translation_key="price",
+        suggested_object_id="old_auto_price",
+    )
+
+    assert await async_migrate_entry(hass, entry)
+    assert entry.minor_version == 2
+    assert registry.async_get(PREFERRED_SENSOR_ENTITY_IDS["price"]) is not None
+
+    registry.async_update_entity(
+        PREFERRED_SENSOR_ENTITY_IDS["price"], new_entity_id="sensor.house_price"
+    )
+    assert await async_migrate_entry(hass, entry)  # already migrated
+    await _async_migrate_entity_registry(hass, entry, rename_entity_ids=False)
+
+    renamed = registry.async_get("sensor.house_price")
+    assert renamed is not None and renamed.id == created.id
+    assert registry.async_get(PREFERRED_SENSOR_ENTITY_IDS["price"]) is None
