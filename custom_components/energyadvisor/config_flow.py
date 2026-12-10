@@ -46,6 +46,8 @@ from .config_flow_helpers import (
     _validate_nordpool_prices_sensor,
     _validate_optional_sensor_entities,
     _validate_solar_forecast_entities,
+    clearable_keys,
+    suggest_current_values,
 )
 from .const import (
     CONF_BATTERY_CAPACITY_KWH,
@@ -800,6 +802,20 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
         self.unit_of_measurement = ""
         self._initialized = False
 
+    def async_show_form(self, *, data_schema=None, **kwargs) -> ConfigFlowResult:
+        """Show stored values as suggestions so that fields can be cleared."""
+        if data_schema is not None:
+            data_schema = suggest_current_values(data_schema)
+        return super().async_show_form(data_schema=data_schema, **kwargs)
+
+    def _store_step(self, user_input: dict[str, Any]) -> None:
+        """Save a submitted step, removing the optional fields left empty."""
+        shown = self.cur_step.get("data_schema") if self.cur_step else None
+        for key in clearable_keys(shown):
+            if key not in user_input:
+                self.current_options.pop(key, None)
+        self.current_options.update(user_input)
+
     def _update_price_sensor_attributes(
         self, sensor_attributes: dict[str, Any] | None
     ) -> None:
@@ -888,7 +904,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
     async def async_step_performance_sources(self, user_input=None) -> ConfigFlowResult:
         if user_input is not None:
             self.current_options.pop(PERFORMANCE_PREFIX + "phase_guard_entity", None)
-            self.current_options.update(user_input)
+            self._store_step(user_input)
             return await self.async_step_performance()
         return self.async_show_form(
             step_id="performance_sources",
@@ -901,7 +917,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
             if sum(user_input.values()) <= 0:
                 errors["base"] = "performance_weights_invalid"
             else:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_performance()
         return self.async_show_form(
             step_id="performance_weights",
@@ -1017,7 +1033,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                     errors["base"] = "low_threshold_higher_than_high_threshold"
 
                 if not errors:
-                    self.current_options.update(user_input)
+                    self._store_step(user_input)
                     self.current_options[CONF_DEBUG] = bool(
                         user_input.get(CONF_DEBUG, False)
                     )
@@ -1042,7 +1058,9 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                             ),
                             "suffix": self.unit_of_measurement,
                         },
-                        default=self.current_options.get(CONF_LOW_THRESHOLD),
+                        default=_schema_default(
+                            self.current_options.get(CONF_LOW_THRESHOLD)
+                        ),
                     ): vol.All(vol.Coerce(float), vol.Range(min=0)),
                     vol.Optional(
                         CONF_HIGH_THRESHOLD,
@@ -1052,7 +1070,9 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                             ),
                             "suffix": self.unit_of_measurement,
                         },
-                        default=self.current_options.get(CONF_HIGH_THRESHOLD),
+                        default=_schema_default(
+                            self.current_options.get(CONF_HIGH_THRESHOLD)
+                        ),
                     ): vol.All(vol.Coerce(float), vol.Range(min=0)),
                     vol.Optional(
                         CONF_DEBUG,
@@ -1068,7 +1088,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
     ) -> ConfigFlowResult:
         errors = {}
         if user_input is not None:
-            self.current_options.update(user_input)
+            self._store_step(user_input)
             return await self.async_step_price_settings()
 
         return self.async_show_form(
@@ -1119,7 +1139,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
     ) -> ConfigFlowResult:
         errors = {}
         if user_input is not None:
-            self.current_options.update(user_input)
+            self._store_step(user_input)
             return await self.async_step_price_settings()
 
         return self.async_show_form(
@@ -1170,7 +1190,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
     ) -> ConfigFlowResult:
         errors = {}
         if user_input is not None:
-            self.current_options.update(user_input)
+            self._store_step(user_input)
             return await self.async_step_price_settings()
 
         return self.async_show_form(
@@ -1210,7 +1230,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 )
             )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_forecast_settings()
 
         form_values = {
@@ -1246,7 +1266,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                     _validate_optional_sensor_entities(self.hass, battery_entities)
                 )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_battery_settings()
 
         form_values = {
@@ -1276,7 +1296,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 )
             )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_battery_settings()
 
         form_values = {
@@ -1303,7 +1323,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
             }
             errors.update(_validate_optional_sensor_entities(self.hass, grid_entities))
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 self.current_options.pop("battery_optimization_enabled", None)
                 return await self.async_step_init()
 
@@ -1329,7 +1349,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 _validate_optional_sensor_entities(self.hass, household_entities)
             )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_forecast_settings()
 
         form_values = {
@@ -1354,7 +1374,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 _validate_optional_sensor_entities(self.hass, household_entities)
             )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 for key in HOUSEHOLD_NUMERIC_KEYS:
                     self.current_options[key] = user_input.get(key)
                 return await self.async_step_forecast_settings()
@@ -1381,7 +1401,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 _validate_optional_sensor_entities(self.hass, hot_water_entities)
             )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_forecast_settings()
 
         form_values = {
@@ -1406,7 +1426,7 @@ class EnergyAdvisorOptionFlowHandler(OptionsFlow):
                 _validate_optional_sensor_entities(self.hass, flexible_entities)
             )
             if not errors:
-                self.current_options.update(user_input)
+                self._store_step(user_input)
                 return await self.async_step_forecast_settings()
 
         form_values = {

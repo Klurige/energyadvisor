@@ -165,9 +165,53 @@ def _dev_default(*keys: str):
     return None
 
 
+class CurrentValue:
+    """Default that holds a field's stored value.
+
+    The config flow uses it as a plain default. The options flow turns it into
+    a suggested value (see suggest_current_values), so that a field the user
+    clears is left out of the submitted form instead of refilled.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+    def __call__(self) -> Any:
+        return self.value
+
+
 def _schema_default(value: Any) -> Any:
     """Return a voluptuous default marker for an optional field."""
-    return value if value is not None else vol.UNDEFINED
+    return CurrentValue(value) if value is not None else vol.UNDEFINED
+
+
+def suggest_current_values(schema: vol.Schema) -> vol.Schema:
+    """Show stored values as suggestions instead of defaults."""
+    fields = {}
+    for marker, validator in schema.schema.items():
+        if isinstance(marker, vol.Optional) and isinstance(
+            marker.default, CurrentValue
+        ):
+            description = {
+                **(marker.description or {}),
+                "suggested_value": marker.default.value,
+            }
+            marker = vol.Optional(marker.schema, description=description)
+        fields[marker] = validator
+    return vol.Schema(fields, extra=schema.extra)
+
+
+def clearable_keys(schema: vol.Schema | None) -> set[str]:
+    """Return optional fields that a form leaves out when the user clears them."""
+    if schema is None:
+        return set()
+    return {
+        marker.schema
+        for marker in schema.schema
+        if isinstance(marker, vol.Optional) and marker.default is vol.UNDEFINED
+    }
 
 
 def _form_value(data: dict[str, Any], key: str) -> Any:

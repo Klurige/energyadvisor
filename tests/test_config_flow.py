@@ -1020,3 +1020,94 @@ async def test_options_flow_preserves_zero_battery_margin() -> None:
     assert result["data"][CONF_BATTERY_OPTIMIZATION_HORIZON_HOURS] == 36.0
     assert result["data"][CONF_BATTERY_MIN_SOC_PCT] == 10.0
     assert result["data"][CONF_BATTERY_MAX_SOC_PCT] == 90.0
+
+
+@pytest.mark.asyncio
+async def test_options_flow_clearing_solar_entities_turns_solar_off() -> None:
+    """A cleared field must be removed, not refilled with the stored value."""
+    config_entry = MagicMock()
+    config_entry.options = {
+        CONF_NORDPOOL_PRICES_SENSOR: "sensor.nordpool_prices",
+        CONF_FORECAST_ENTITY: "sensor.solar_today",
+        CONF_POWER_ENTITY: "sensor.solar_power",
+    }
+    handler = EnergyAdvisorOptionFlowHandler()
+    handler._config_entry = config_entry
+    handler.current_options = dict(config_entry.options)
+    handler.unit_of_measurement = "EUR/kWh"
+    handler.hass = MagicMock()
+
+    form = await handler.async_step_solar_forecast()
+    markers = {marker.schema: marker for marker in form["data_schema"].schema}
+    forecast = markers[CONF_FORECAST_ENTITY]
+    assert forecast.default is vol.UNDEFINED
+    assert forecast.description["suggested_value"] == "sensor.solar_today"
+
+    # The flow manager validates the submitted form against the shown schema.
+    handler.cur_step = form
+    submitted = form["data_schema"]({})
+    assert submitted == {}
+    await handler.async_step_solar_forecast(submitted)
+
+    assert CONF_FORECAST_ENTITY not in handler.current_options
+    assert CONF_POWER_ENTITY not in handler.current_options
+    assert handler.current_options[CONF_NORDPOOL_PRICES_SENSOR]
+
+
+@pytest.mark.asyncio
+async def test_options_flow_clearing_threshold_keeps_suffix_and_drops_value(
+    monkeypatch,
+) -> None:
+    config_entry = MagicMock()
+    config_entry.options = {
+        CONF_NORDPOOL_PRICES_SENSOR: "sensor.nordpool_prices",
+        CONF_LOW_THRESHOLD: 0.5,
+        CONF_HIGH_THRESHOLD: 2.0,
+    }
+    handler = EnergyAdvisorOptionFlowHandler()
+    handler._config_entry = config_entry
+    handler.current_options = dict(config_entry.options)
+    handler.hass = MagicMock()
+    monkeypatch.setattr(
+        config_flow_module,
+        "_validate_nordpool_prices_sensor",
+        _async_return((True, {"unit_of_measurement": "EUR/kWh"})),
+    )
+
+    form = await handler.async_step_price_source()
+    markers = {marker.schema: marker for marker in form["data_schema"].schema}
+    assert markers[CONF_LOW_THRESHOLD].description == {
+        "suggested_value": 0.5,
+        "suffix": "EUR/kWh",
+    }
+    handler.cur_step = form
+    await handler.async_step_price_source(
+        form["data_schema"](
+            {CONF_NORDPOOL_PRICES_SENSOR: "sensor.nordpool_prices"}
+            | {CONF_HIGH_THRESHOLD: 2.0}
+        )
+    )
+    assert CONF_LOW_THRESHOLD not in handler.current_options
+    assert handler.current_options[CONF_HIGH_THRESHOLD] == 2.0
+
+
+def _async_return(value):
+    async def result(*args, **kwargs):
+        return value
+
+    return result
+
+
+@pytest.mark.asyncio
+async def test_config_flow_keeps_stored_values_as_plain_defaults() -> None:
+    """Only the options flow turns stored values into suggestions."""
+    from custom_components.energyadvisor.config_flow_helpers import (
+        _build_solar_forecast_schema,
+    )
+
+    schema = vol.Schema(
+        _build_solar_forecast_schema(
+            {CONF_FORECAST_ENTITY: "sensor.f", CONF_POWER_ENTITY: "sensor.p"}
+        )
+    )
+    assert schema({})[CONF_FORECAST_ENTITY] == "sensor.f"
