@@ -426,6 +426,7 @@ async def test_coordinator_persists_raw_history_across_restart(tmp_path: Path) -
     await coordinator._async_capture_target(meter_target, meter_state, source="event")
     await coordinator._async_capture_target(water_target, water_state, source="event")
 
+    await coordinator._async_write_pending_raw_locked()
     with sqlite3.connect(coordinator._db_path()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM raw_samples").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 1
@@ -442,6 +443,7 @@ async def test_coordinator_persists_raw_history_across_restart(tmp_path: Path) -
         captured_at=first_ts + timedelta(seconds=60),
     )
 
+    await coordinator._async_write_pending_raw_locked()
     with sqlite3.connect(coordinator._db_path()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM raw_samples").fetchone()[0] == 1
 
@@ -457,6 +459,7 @@ async def test_coordinator_persists_raw_history_across_restart(tmp_path: Path) -
         captured_at=first_ts + timedelta(seconds=121),
     )
 
+    await coordinator._async_write_pending_raw_locked()
     with sqlite3.connect(coordinator._db_path()) as conn:
         rows = conn.execute(
             "SELECT ts_utc, value, unit, quality FROM raw_samples ORDER BY ts_utc"
@@ -2013,3 +2016,37 @@ async def test_setup_drops_the_unread_interval_energy_table(tmp_path: Path) -> N
     assert "interval_energy" not in tables
     assert len(_meter_intervals(coordinator)) == 1
     await coordinator.async_shutdown()
+
+
+async def test_raw_samples_are_written_in_batches_and_before_reads(
+    tmp_path: Path,
+) -> None:
+    coordinator, _hass = _make_coordinator(tmp_path)
+    await _setup_coordinator(coordinator)
+    writes = []
+    real_write = coordinator._write_raw_rows_sync
+
+    def recording_write(samples, events):
+        writes.append(len(samples) + len(events))
+        real_write(samples, events)
+
+    coordinator._write_raw_rows_sync = recording_write
+    first = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+    with patch(f"{_COORDINATOR_MODULE}.async_call_later") as call_later:
+        for minute in range(5):
+            await _capture_meter(
+                coordinator,
+                f"{1 + minute / 10}",
+                "kWh",
+                first + timedelta(minutes=minute),
+            )
+    assert writes == []
+    call_later.assert_called_once()  # one flush timer for the batch
+
+    assert await coordinator._async_finalize_history(first + timedelta(minutes=15))
+    assert writes == [5]  # one transaction, written before the rebuild read
+    assert len(coordinator._load_meter_samples_sync()) == 5
+
+    await _capture_meter(coordinator, "2.0", "kWh", first + timedelta(minutes=6))
+    await coordinator.async_shutdown()
+    assert writes == [5, 1]  # pending samples are kept at shutdown

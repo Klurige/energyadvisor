@@ -25,6 +25,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_state_change_event,
     async_track_time_change,
     async_track_time_interval,
@@ -107,6 +108,9 @@ HARD_GAP_SEC = 1800
 RAW_REQUIRED_POLL_INTERVAL = timedelta(seconds=60)
 RAW_OPTIONAL_POLL_INTERVAL = timedelta(seconds=120)
 RAW_HEARTBEAT_SECONDS = float(MAX_INTERVAL_FOR_SPIKES_SEC)
+# Raw samples are written in one transaction this often instead of one
+# commit per reading; anything that reads them writes the pending ones first.
+RAW_SAMPLE_FLUSH_SECONDS = 60
 RAW_SAMPLE_RETENTION_DAYS = 21
 # After the first full rebuild, only this many closed slots before the last
 # finalized slot are rebuilt, so late samples are still picked up.
@@ -318,6 +322,9 @@ class HouseholdForecastCoordinator:
 
         self._db: sqlite3.Connection | None = None
         self._db_write_lock = asyncio.Lock()
+        self._pending_raw_samples: list[tuple[str, str, float, str | None, str]] = []
+        self._pending_raw_events: list[tuple[str, str, float, str, str]] = []
+        self._unsub_raw_flush: Callable[[], None] | None = None
         # True while a history rebuild runs as one transaction, so helpers
         # that normally commit their own writes leave the commit to it.
         self._rebuilding = False
@@ -613,8 +620,12 @@ class HouseholdForecastCoordinator:
                         )
         finally:
             self._initial_rebuild_task = None
+            if self._unsub_raw_flush is not None:
+                self._unsub_raw_flush()
+                self._unsub_raw_flush = None
             if self._db is not None:
                 async with self._db_write_lock:
+                    await self._async_write_pending_raw_locked()
                     await self.hass.async_add_executor_job(self._close_db_sync)
 
     def register_update_callback(self, cb: Callable[[], None]) -> None:
@@ -984,49 +995,43 @@ class HouseholdForecastCoordinator:
             )
         return targets
 
-    def _upsert_raw_sample_sync(
+    @callback
+    def _schedule_raw_flush(self) -> None:
+        if self._unsub_raw_flush is None:
+            self._unsub_raw_flush = async_call_later(
+                self.hass, RAW_SAMPLE_FLUSH_SECONDS, self._async_flush_raw_timer
+            )
+
+    async def _async_flush_raw_timer(self, _now: datetime) -> None:
+        self._unsub_raw_flush = None
+        async with self._db_write_lock:
+            await self._async_write_pending_raw_locked()
+
+    async def _async_write_pending_raw_locked(self) -> None:
+        """Write buffered raw samples; the caller holds the write lock."""
+        samples, self._pending_raw_samples = self._pending_raw_samples, []
+        events, self._pending_raw_events = self._pending_raw_events, []
+        if (samples or events) and self._db is not None:
+            await self.hass.async_add_executor_job(
+                self._write_raw_rows_sync, samples, events
+            )
+
+    def _write_raw_rows_sync(
         self,
-        sensor_key: str,
-        ts_utc: datetime,
-        value: float,
-        unit: str | None,
-        quality: str,
+        samples: list[tuple[str, str, float, str | None, str]],
+        events: list[tuple[str, str, float, str, str]],
     ) -> None:
-        """Store one raw numeric sample."""
+        """Store buffered raw numeric and event samples in one transaction."""
         db = self._ensure_db()
-        db.execute(
+        db.executemany(
             "INSERT OR REPLACE INTO raw_samples "
             "(ts_utc, sensor_key, value, unit, quality) VALUES (?, ?, ?, ?, ?)",
-            (
-                self._format_utc_timestamp(ts_utc),
-                sensor_key,
-                value,
-                unit,
-                quality,
-            ),
+            samples,
         )
-        db.commit()
-
-    def _upsert_raw_event_sync(
-        self,
-        event_key: str,
-        ts_utc: datetime,
-        state_num: float,
-        state_text: str,
-        quality: str,
-    ) -> None:
-        """Store one raw event sample."""
-        db = self._ensure_db()
-        db.execute(
+        db.executemany(
             "INSERT OR REPLACE INTO raw_events "
             "(ts_utc, event_key, state_num, state_text, quality) VALUES (?, ?, ?, ?, ?)",
-            (
-                self._format_utc_timestamp(ts_utc),
-                event_key,
-                state_num,
-                state_text,
-                quality,
-            ),
+            events,
         )
         db.commit()
 
@@ -1227,6 +1232,7 @@ class HouseholdForecastCoordinator:
         ):
             return
         async with self._db_write_lock:
+            await self._async_write_pending_raw_locked()
             await self.hass.async_add_executor_job(self._purge_old_data_sync, prune_now)
         self._last_raw_prune_utc = prune_now
 
@@ -1261,15 +1267,10 @@ class HouseholdForecastCoordinator:
             if same_value:
                 quality = "heartbeat"
 
-        async with self._db_write_lock:
-            await self.hass.async_add_executor_job(
-                self._upsert_raw_sample_sync,
-                target.key,
-                ts_utc,
-                value,
-                unit,
-                quality,
-            )
+        self._pending_raw_samples.append(
+            (self._format_utc_timestamp(ts_utc), target.key, value, unit, quality)
+        )
+        self._schedule_raw_flush()
         self._latest_numeric_samples[target.key] = _LatestNumericSample(
             ts_utc=ts_utc,
             value=value,
@@ -1316,15 +1317,16 @@ class HouseholdForecastCoordinator:
             if same_value:
                 quality = "heartbeat"
 
-        async with self._db_write_lock:
-            await self.hass.async_add_executor_job(
-                self._upsert_raw_event_sync,
+        self._pending_raw_events.append(
+            (
+                self._format_utc_timestamp(ts_utc),
                 target.key,
-                ts_utc,
                 state_num,
                 state_text,
                 quality,
             )
+        )
+        self._schedule_raw_flush()
         self._latest_event_samples[target.key] = _LatestEventSample(
             ts_utc=ts_utc,
             state_num=state_num,
@@ -2985,6 +2987,7 @@ class HouseholdForecastCoordinator:
         """Rebuild the interval, slot, and forecast history for the meter."""
         finalize_now = self._normalize_utc_timestamp(now_utc)
         async with self._db_write_lock:
+            await self._async_write_pending_raw_locked()
             return await self.hass.async_add_executor_job(
                 self._rebuild_history_sync,
                 finalize_now,
