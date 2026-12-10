@@ -5,9 +5,17 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 
-from .const import DOMAIN, LOGGER, PREFERRED_SENSOR_ENTITY_IDS, build_sensor_unique_id
+from .const import (
+    CONF_DEBUG,
+    CONF_NORDPOOL_PRICES_SENSOR,
+    DOMAIN,
+    LOGGER,
+    PREFERRED_SENSOR_ENTITY_IDS,
+    build_sensor_unique_id,
+)
 from .grid_resale import migrate_resale_options, resale_sources_configured
 from .grid_resale_http import GridResaleExportView
 from .models import EnergyAdvisorRuntimeData
@@ -163,6 +171,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     options, needs_review = migrate_resale_options(dict(entry.options))
     if options != dict(entry.options):
         hass.config_entries.async_update_entry(entry, options=options)
+    if not options.get(CONF_DEBUG, False):
+        # Imported here so that tests patching the sensor platform's resolver
+        # see the same function.
+        from .sensor import _resolve_nordpool_config_entry_id
+
+        prices_sensor = options.get(CONF_NORDPOOL_PRICES_SENSOR, "")
+        if _resolve_nordpool_config_entry_id(hass, prices_sensor) is None:
+            # The Nord Pool entity may not be registered yet; let HA retry.
+            raise ConfigEntryNotReady(
+                f"No Nord Pool config entry found for {prices_sensor}"
+            )
     issue_id = f"grid_resale_shared_sources_{entry.entry_id}"
     if needs_review or not resale_sources_configured(options):
         LOGGER.warning(

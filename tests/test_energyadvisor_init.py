@@ -79,10 +79,11 @@ async def test_async_unload_entry(hass):
     assert result is True
 
 
-async def test_async_update_options_triggers_reload(hass):
+async def test_async_update_options_triggers_reload(hass, nordpool_resolved):
     """Test that updating options triggers a config entry reload."""
     entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
     entry.add_to_hass(hass)
+    hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
 
     assert await async_setup_component(hass, DOMAIN, {}) is True
 
@@ -327,7 +328,7 @@ async def test_new_performance_statistics_survive_registry_migration(hass):
 
 
 async def test_async_setup_entry_stores_runtime_data_and_registers_reload_listener(
-    hass,
+    hass, nordpool_resolved
 ):
     entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
     entry.add_to_hass(hass)
@@ -387,3 +388,23 @@ async def test_async_unload_entry_removes_runtime_data_and_service():
             call(DOMAIN, "import_grid_resale_history"),
         ]
     )
+
+
+async def test_setup_retries_when_nord_pool_entry_cannot_be_resolved(hass):
+    """Without a Nord Pool entry the entry must retry, not load with no entities."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options={"nordpool_prices_sensor": "sensor.not_from_nordpool"},
+    )
+    entry.add_to_hass(hass)
+    hass.http = MagicMock()
+    forward = AsyncMock(return_value=True)
+    hass.config_entries.async_forward_entry_setups = forward
+
+    await hass.config_entries.async_setup(entry.entry_id)
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    forward.assert_not_awaited()

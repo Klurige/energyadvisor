@@ -772,7 +772,9 @@ def test_legacy_sources_migrate_without_changing_shared_configuration(enabled):
     assert migrated[CONF_RESALE_SOURCES_NEED_REVIEW] is True
 
 
-async def test_conflicting_legacy_sources_raise_repair_without_touching_ledger(hass):
+async def test_conflicting_legacy_sources_raise_repair_without_touching_ledger(
+    hass, nordpool_resolved
+):
     from homeassistant.helpers import issue_registry as ir
 
     from custom_components.energyadvisor import async_setup_entry

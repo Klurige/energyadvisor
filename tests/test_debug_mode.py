@@ -490,7 +490,7 @@ async def test_entry_setup_registers_debug_service_only_with_debug_coordinator(
 ) -> None:
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_DEBUG: True})
     entry.add_to_hass(hass)
     entry.add_update_listener = MagicMock(return_value=lambda: None)
     hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
