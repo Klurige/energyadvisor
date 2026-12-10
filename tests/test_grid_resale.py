@@ -432,6 +432,30 @@ def make_coordinator(hass, tmp_path):
     return entry, GridResaleCoordinator(hass, entry)
 
 
+async def test_unconfigured_sources_are_not_captured_on_every_update(hass, tmp_path):
+    hass.config.config_dir = str(tmp_path)
+    entry = MockConfigEntry(
+        domain=DOMAIN, options={POWER_KEYS["grid_import"]: "sensor.resale_import"}
+    )
+    entry.add_to_hass(hass)
+    coordinator = GridResaleCoordinator(hass, entry)
+    hass.states.async_set("sensor.resale_import", "1", {"unit_of_measurement": "kW"})
+    await coordinator.async_setup()
+    try:
+        assert coordinator.data["quality_status"] == "sources_not_configured"
+        with patch.object(
+            coordinator, "_async_capture", wraps=coordinator._async_capture
+        ) as capture:
+            for value in ("2", "3"):
+                hass.states.async_set(
+                    "sensor.resale_import", value, {"unit_of_measurement": "kW"}
+                )
+                await hass.async_block_till_done()
+        capture.assert_not_called()
+    finally:
+        await coordinator.async_shutdown()
+
+
 def snapshot(at, readings):
     return {
         key: {"state": value, "unit": "kW", "reported_utc": at.isoformat()}

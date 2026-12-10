@@ -93,10 +93,11 @@ class GridResaleCoordinator(DataUpdateCoordinator[dict]):
                 self._async_capture_event(event.time_fired, snapshot)
             )
 
-        entities = [entity for entity in self.entities.values() if entity]
-        if entities:
+        # Until all four sources are configured nothing can be recorded, so
+        # don't rerun the capture on every update of the ones that are.
+        if self.sources_configured:
             self._unsubscribe = async_track_state_change_event(
-                self.hass, entities, changed
+                self.hass, list(self.entities.values()), changed
             )
         self._schedule_year_reset(now)
 
