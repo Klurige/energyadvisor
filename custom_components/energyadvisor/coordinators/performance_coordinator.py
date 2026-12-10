@@ -369,9 +369,11 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         self._spawn(self._scheduled_evaluate(dt_util.now().date() - timedelta(days=1)))
 
     async def _scheduled_evaluate(self, day: date) -> None:
+        # One bad day (for example a damaged archive) must not stop the
+        # evaluation of the days after it.
         try:
             await self.async_evaluate(day)
-        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+        except Exception:
             _LOGGER.exception("Performance evaluation failed for %s", day)
 
     async def _catch_up(self) -> None:
@@ -392,7 +394,7 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                 if result.get("status") != "ok" and day.isoformat() in self._archives:
                     try:
                         result = await self.async_evaluate(day, rescore_only=True)
-                    except (ValueError, OSError, RuntimeError):
+                    except Exception:
                         _LOGGER.exception(
                             "Unable to rescore archived evidence for %s", day
                         )
@@ -422,6 +424,8 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                         self._schedule_save()
                     else:
                         _LOGGER.warning("Unable to rescore %s: %s", key, err)
+                except Exception:
+                    _LOGGER.exception("Unable to rescore %s", key)
                 await asyncio.sleep(0)
 
     async def async_rescore_all(self) -> dict:
@@ -437,6 +441,8 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
                     await self.async_evaluate(day, rescore_only=True)
                 except ValueError as err:
                     _LOGGER.warning("Unable to rescore %s: %s", day, err)
+                except Exception:
+                    _LOGGER.exception("Unable to rescore %s", day)
                 await asyncio.sleep(0)
 
         self._spawn(run())

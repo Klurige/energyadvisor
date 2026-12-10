@@ -1707,3 +1707,47 @@ def test_battery_efficiency_sensor_reads_the_rolling_fit():
     assert attributes["suggested_planner_efficiency_pct"] == 89
     sensor.coordinator = SimpleNamespace(data=None)
     assert sensor.native_value is None
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_on_one_day_does_not_stop_the_others(hass, freezer):
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        FORMULA_VERSION,
+        PerformanceCoordinator,
+    )
+
+    freezer.move_to("2026-11-29T12:00:00+00:00")
+    coordinator = PerformanceCoordinator(
+        hass,
+        SimpleNamespace(options={}, entry_id="test"),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(),
+        None,
+    )
+    days = ["2026-11-01", "2026-11-02", "2026-11-03"]
+    coordinator._archives = {day: {} for day in days}
+    coordinator._state["results"] = {
+        day: {"formula_version": FORMULA_VERSION - 1} for day in days
+    }
+    evaluated = []
+
+    async def evaluate(day, **_kwargs):
+        evaluated.append(day)
+        if len(evaluated) == 1:
+            raise KeyError("damaged archive")
+        return {"status": "ok"}
+
+    coordinator.async_evaluate = evaluate
+    await coordinator._rescore_outdated()
+    assert len(evaluated) == 3
+
+    evaluated.clear()
+    with patch(
+        "custom_components.energyadvisor.coordinators.performance_coordinator.asyncio.sleep",
+        new_callable=AsyncMock,
+    ):
+        coordinator._rescore_outdated = AsyncMock()
+        await coordinator._catch_up()
+    assert len(evaluated) >= 30  # every day of the window, despite the first error
+    await coordinator.async_shutdown()
