@@ -7,10 +7,12 @@ battery modes follow published battery plans independently of price updates.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -243,15 +245,40 @@ async def async_setup_entry(
     async_add_entities(entities, True)
     coordinator.start()
 
-    @callback
-    def _async_cleanup_nordpool_task(_event=None) -> None:
-        _LOGGER.debug("Cleaning up Nordpool coordinator on unload.")
-        coordinator.stop()
-        if household_coordinator is not None:
-            hass.async_create_task(household_coordinator.async_shutdown())
-        if heating_coordinator is not None:
-            hass.async_create_task(heating_coordinator.async_shutdown())
-        if solar_coordinator is not None:
-            hass.async_create_task(solar_coordinator.async_shutdown())
+    async def _async_shutdown_coordinators(_event=None) -> None:
+        """Stop polling and close the forecast databases.
 
-    entry.async_on_unload(_async_cleanup_nordpool_task)
+        Returned to async_on_unload as a coroutine, so that the unload, and a
+        reload's new setup, wait until the old coordinators are closed.
+        """
+        _LOGGER.debug("Shutting down Energy Advisor coordinators.")
+        coordinator.stop()
+        forecast_coordinators = [
+            forecast
+            for forecast in (
+                household_coordinator,
+                heating_coordinator,
+                solar_coordinator,
+            )
+            if forecast is not None
+        ]
+        results = await asyncio.gather(
+            *(forecast.async_shutdown() for forecast in forecast_coordinators),
+            return_exceptions=True,
+        )
+        for forecast, result in zip(forecast_coordinators, results, strict=True):
+            if isinstance(result, Exception):
+                _LOGGER.error(
+                    "Shutting down %s failed",
+                    type(forecast).__name__,
+                    exc_info=result,
+                )
+
+    entry.async_on_unload(_async_shutdown_coordinators)
+    # Entries are not unloaded when Home Assistant stops; close the databases
+    # then as well so their WAL files are checkpointed.
+    entry.async_on_unload(
+        hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, _async_shutdown_coordinators
+        )
+    )

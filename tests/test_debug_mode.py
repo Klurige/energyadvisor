@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -297,7 +298,7 @@ async def test_sensor_setup_in_debug_mode_uses_debug_coordinator() -> None:
     )
 
     with patch.object(ElprisDebugCoordinator, "stop") as stop:
-        entry.async_on_unload.call_args.args[0]()
+        await entry.async_on_unload.call_args_list[0].args[0]()
     stop.assert_called_once_with()
 
 
@@ -397,6 +398,20 @@ async def test_sensor_registration_does_not_wait_for_household_history() -> None
             add_entities.assert_called_once()
             nordpool.return_value.start.assert_called_once()
             assert not household._initial_rebuild_task.done()
+
+            # Unloading waits for the forecast coordinators to close, so a
+            # reload's new setup cannot race the old instance.
+            shutdown = entry.async_on_unload.call_args_list[0].args[0]
+            hass.bus.async_listen_once.assert_called_once_with(
+                EVENT_HOMEASSISTANT_STOP, shutdown
+            )
+            unload = asyncio.create_task(shutdown())
+            await asyncio.sleep(0.01)
+            assert not unload.done()
+            release.set()
+            await asyncio.wait_for(unload, timeout=1)
+            nordpool.return_value.stop.assert_called_once()
+            assert household._initial_rebuild_task is None
     finally:
         release.set()
         await household.async_shutdown()
