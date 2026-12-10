@@ -312,11 +312,11 @@ class ResaleLedger:
         exports. Export is processed before charging in the same interval.
         """
         with self._session() as conn, conn:
-            inserted, replay_years = self._record(
+            inserted, replay_from = self._record(
                 conn, start, end, values, evidence, configuration_id, source, quality
             )
-            for year in replay_years:
-                self._replay(conn, year)
+            for year, since in replay_from.items():
+                self._replay(conn, year, since)
         return inserted
 
     def record_many(
@@ -324,7 +324,7 @@ class ResaleLedger:
     ) -> tuple[int, int]:
         """Commit a historical chunk and replay each affected year only once."""
         inserted = skipped = 0
-        replay_years: set[int] = set()
+        replay_from: dict[int, str] = {}
         with self._session() as conn, conn:
             for start, end, values, evidence, quality in rows:
                 added, affected = self._record(
@@ -339,9 +339,10 @@ class ResaleLedger:
                 )
                 inserted += added
                 skipped += not added
-                replay_years.update(affected)
-            for year in replay_years:
-                self._replay(conn, year)
+                for year, since in affected.items():
+                    replay_from[year] = min(since, replay_from.get(year, since))
+            for year, since in replay_from.items():
+                self._replay(conn, year, since)
         return inserted, skipped
 
     def _record(
@@ -354,7 +355,9 @@ class ResaleLedger:
         configuration_id: int,
         source: str,
         quality: str,
-    ) -> tuple[int, set[int]]:
+    ) -> tuple[int, dict[int, str]]:
+        """Insert one observation; return the count and, per tax year, the
+        start of the earliest interval whose successors need a replay."""
         if start.tzinfo is None or end.tzinfo is None or end <= start:
             raise ValueError("A resale interval must have increasing aware timestamps")
         start, end = start.astimezone(UTC), end.astimezone(UTC)
@@ -365,7 +368,11 @@ class ResaleLedger:
         ):
             raise ValueError("Invalid resale power readings")
         inserted = 0
-        replay_years: set[int] = set()
+        replay_from: dict[int, str] = {}
+
+        def needs_replay(year: int, since: str) -> None:
+            replay_from[year] = min(since, replay_from.get(year, since))
+
         payload = json.dumps(evidence, sort_keys=True)
         conn.execute(
             "INSERT OR IGNORE INTO samples "
@@ -397,7 +404,10 @@ class ResaleLedger:
                 ):
                     continue
                 self._archive_invalid_intervals(conn, overlaps, begin, stop, sample_id)
-                replay_years.add(year)
+                needs_replay(
+                    year,
+                    min(min(row["start_utc"] for row in overlaps), begin.isoformat()),
+                )
             charged, exported = (
                 flows(values, (stop - begin).total_seconds() / 3600)
                 if values is not None
@@ -446,8 +456,8 @@ class ResaleLedger:
                 "SELECT 1 FROM intervals WHERE tax_year=? AND start_utc>? LIMIT 1",
                 (year, begin.isoformat()),
             ).fetchone():
-                replay_years.add(year)
-        return inserted, replay_years
+                needs_replay(year, begin.isoformat())
+        return inserted, replay_from
 
     @staticmethod
     def _archive_invalid_intervals(
@@ -482,11 +492,30 @@ class ResaleLedger:
                     )
 
     @staticmethod
-    def _replay(conn: sqlite3.Connection, year: int) -> None:
-        allowance = charged = exported = 0.0
-        estimated = flagged = 0
+    def _replay(conn: sqlite3.Connection, year: int, since: str = "") -> None:
+        """Recompute allowances from the interval starting at since onward.
+
+        Intervals before since are unchanged, so the running totals start from
+        their sums and the last one's allowance instead of a full-year pass.
+        """
+        prefix = conn.execute(
+            "SELECT COALESCE(SUM(grid_charge_kwh), 0), COALESCE(SUM(eligible_kwh), 0), "
+            "COALESCE(SUM(quality='hourly_estimate'), 0), "
+            "COALESCE(SUM(quality!='measured'), 0), COUNT(*) "
+            "FROM intervals WHERE tax_year=? AND start_utc<?",
+            (year, since),
+        ).fetchone()
+        charged, exported, estimated, flagged, count = prefix
+        last = conn.execute(
+            "SELECT allowance_kwh FROM intervals WHERE tax_year=? AND start_utc<? "
+            "ORDER BY start_utc DESC LIMIT 1",
+            (year, since),
+        ).fetchone()
+        allowance = last[0] if last else 0.0
         rows = conn.execute(
-            "SELECT * FROM intervals WHERE tax_year=? ORDER BY start_utc", (year,)
+            "SELECT * FROM intervals WHERE tax_year=? AND start_utc>=? "
+            "ORDER BY start_utc",
+            (year, since),
         ).fetchall()
         for row in rows:
             eligible = min(allowance, row["battery_export_kwh"])
@@ -503,7 +532,7 @@ class ResaleLedger:
             "UPDATE year_totals SET grid_charged_kwh=?, eligible_export_kwh=?, "
             "allowance_kwh=?, estimated_interval_count=?, interval_count=?, "
             "flagged_intervals=? WHERE tax_year=?",
-            (charged, exported, allowance, estimated, len(rows), flagged, year),
+            (charged, exported, allowance, estimated, count + len(rows), flagged, year),
         )
 
     def summary(self, now: datetime) -> dict:

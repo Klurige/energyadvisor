@@ -1163,3 +1163,57 @@ def test_sensor_writes_volatile_only_changes_at_most_every_15_minutes(freezer):
     sensor._handle_coordinator_update()
     assert sensor.async_write_ha_state.call_count == 3
     assert "interval_count" in GridResaleSensor._unrecorded_attributes
+
+
+def _ledger_rows(ledger):
+    import sqlite3
+
+    with sqlite3.connect(ledger.path) as conn:
+        return (
+            conn.execute(
+                "SELECT start_utc, eligible_kwh, allowance_kwh FROM intervals "
+                "ORDER BY start_utc"
+            ).fetchall(),
+            conn.execute("SELECT * FROM year_totals").fetchall(),
+        )
+
+
+def test_history_import_replays_only_from_the_first_changed_interval(ledger):
+    import sqlite3
+
+    # Live hours 10..39 alternate charging and exporting, leaving gaps.
+    for hour in range(10, 40):
+        if hour % 3:
+            add(ledger, hour, values(battery=1 + hour % 2, imported=2))
+        else:
+            add(ledger, hour, values(battery=-1.5, exported=1.5))
+    # History fills hours 0..9 (charges) and a stale gap is left untouched.
+    rows = [
+        (
+            BASE + h * HOUR,
+            BASE + (h + 1) * HOUR,
+            values(battery=1, imported=1),
+            {},
+            "hourly_estimate",
+        )
+        for h in range(5, 10)
+    ]
+    updates: list[str] = []
+    assert ledger.record_many(rows, 1, "history_hourly_estimate") == (5, 0)
+    incremental = _ledger_rows(ledger)
+
+    # A full-year replay must agree with the incremental one.
+    with sqlite3.connect(ledger.path) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("UPDATE intervals SET eligible_kwh=-1, allowance_kwh=-1")
+        ResaleLedger._replay(conn, 2025)
+    assert _ledger_rows(ledger) == incremental
+    assert incremental[1][0][5] == 35  # interval_count
+
+    # Replaying from an interval leaves earlier rows alone.
+    with sqlite3.connect(ledger.path) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.set_trace_callback(updates.append)
+        ResaleLedger._replay(conn, 2025, (BASE + 30 * HOUR).isoformat())
+    assert sum(s.startswith("UPDATE intervals") for s in updates) == 10
+    assert _ledger_rows(ledger) == incremental
