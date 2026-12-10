@@ -172,6 +172,19 @@ async def test_shutdown_waits_for_initial_rebuild_before_closing_sqlite(
     listener.assert_not_called()
 
 
+async def test_database_is_not_reopened_after_shutdown(tmp_path: Path) -> None:
+    coordinator, _hass = _make_coordinator(tmp_path)
+    await _setup_coordinator(coordinator)
+    await coordinator.async_shutdown()
+    db_file = Path(coordinator._db_path())
+    db_file.unlink()
+
+    # A late job must fail rather than create a fresh, empty database.
+    with pytest.raises(RuntimeError, match="closed"):
+        coordinator._ensure_db()
+    assert not db_file.exists()
+
+
 async def _capture_meter(
     coordinator: HouseholdForecastCoordinator,
     state: str,

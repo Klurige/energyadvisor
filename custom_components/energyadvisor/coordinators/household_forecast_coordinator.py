@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
-import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import json
@@ -50,6 +49,7 @@ from ..const import (
     CONF_WATER_HEATER_POWER_ENTITY,
     CONF_WATER_HEATER_POWER_W,
 )
+from ..sqlite_db import SQLiteDatabase
 from ..util import local_day_slot_starts_utc, slot_index_at
 
 _LOGGER = logging.getLogger(__name__)
@@ -320,8 +320,9 @@ class HouseholdForecastCoordinator:
             f"energyadvisor_household_forecast_{entry.entry_id}",
         )
 
-        self._db: sqlite3.Connection | None = None
-        self._db_write_lock = asyncio.Lock()
+        # Every use of the connection holds its lock, a backup included.
+        self.database = SQLiteDatabase(hass, "household forecast", self._open_db)
+        self._db_write_lock = self.database.lock
         self._pending_raw_samples: list[tuple[str, str, float, str | None, str]] = []
         self._pending_raw_events: list[tuple[str, str, float, str, str]] = []
         self._unsub_raw_flush: Callable[[], None] | None = None
@@ -626,6 +627,7 @@ class HouseholdForecastCoordinator:
             if self._db is not None:
                 async with self._db_write_lock:
                     await self._async_write_pending_raw_locked()
+                    self.database.closed = True
                     await self.hass.async_add_executor_job(self._close_db_sync)
 
     def register_update_callback(self, cb: Callable[[], None]) -> None:
@@ -894,18 +896,20 @@ class HouseholdForecastCoordinator:
         conn.commit()
         return conn
 
+    @property
+    def _db(self) -> sqlite3.Connection | None:
+        return self.database.conn
+
+    @_db.setter
+    def _db(self, conn: sqlite3.Connection | None) -> None:
+        self.database.conn = conn
+
     def _ensure_db(self) -> sqlite3.Connection:
-        if self._db is None:
-            self._db = self._open_db()
-        return self._db
+        return self.database.connection
 
     def _close_db_sync(self) -> None:
         """Checkpoint WAL then close the database connection."""
-        if self._db is not None:
-            with contextlib.suppress(Exception):
-                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            self._db.close()
-            self._db = None
+        self.database.close_sync()
 
     def _parse_utc_timestamp(self, timestamp: str) -> datetime:
         """Parse a stored UTC timestamp string."""

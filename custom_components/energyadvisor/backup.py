@@ -3,39 +3,31 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN, LOGGER
+from .const import DOMAIN
 from .grid_resale import BACKUP_GATE
+from .sqlite_db import SQLiteDatabase
 
-# How long a backup waits for running ledger operations to finish.
+# How long a backup waits for running ledger and forecast database jobs.
 PAUSE_TIMEOUT_SECONDS = 300
 # Where the token of the backup that paused the ledger is kept. Home Assistant
 # calls async_post_backup even when async_pre_backup failed, so only a backup
 # that holds the token may resume the ledger.
 _PAUSE_TOKEN = f"{DOMAIN}_backup_pause_token"
+_PAUSED_DATABASES = f"{DOMAIN}_backup_paused_databases"
 
 
-def _checkpoint(conn: sqlite3.Connection | None) -> None:
-    """Move forecast WAL contents into the main file before it is copied."""
-    if conn is None:
-        return
-    try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    except sqlite3.Error as err:
-        LOGGER.debug("Forecast database checkpoint before backup failed: %s", err)
-
-
-def _forecast_connections(hass: HomeAssistant) -> list[sqlite3.Connection | None]:
-    connections: list[sqlite3.Connection | None] = []
+def _forecast_databases(hass: HomeAssistant) -> list[SQLiteDatabase]:
+    databases = []
     for runtime_data in hass.data.get(DOMAIN, {}).values():
         for name in ("solar_coordinator", "household_coordinator"):
-            coordinator = getattr(runtime_data, name, None)
-            connections.append(getattr(coordinator, "_db", None))
-    return connections
+            database = getattr(getattr(runtime_data, name, None), "database", None)
+            if isinstance(database, SQLiteDatabase) and not database.closed:
+                databases.append(database)
+    return databases
 
 
 def _resume_if_paused(pausing: asyncio.Future[object | None]) -> None:
@@ -59,14 +51,31 @@ async def async_pre_backup(hass: HomeAssistant) -> None:
             "Energy Advisor grid resale ledger stayed busy; try the backup again"
         )
     hass.data[_PAUSE_TOKEN] = token
+    paused: list[SQLiteDatabase] = []
+    hass.data[_PAUSED_DATABASES] = paused
     try:
-        for conn in _forecast_connections(hass):
-            await hass.async_add_executor_job(_checkpoint, conn)
+        async with asyncio.timeout(PAUSE_TIMEOUT_SECONDS):
+            for database in _forecast_databases(hass):
+                # Wait for the coordinator's running job, then keep it out
+                # until the backup is done, with its WAL in the main file.
+                await database.async_pause_for_backup()
+                paused.append(database)
+    except TimeoutError as err:
+        _resume(hass)
+        raise HomeAssistantError(
+            "An Energy Advisor forecast database stayed busy; try the backup again"
+        ) from err
     except BaseException:
-        BACKUP_GATE.resume(hass.data.pop(_PAUSE_TOKEN, None))
+        _resume(hass)
         raise
 
 
 async def async_post_backup(hass: HomeAssistant) -> None:
-    """Resume grid resale ledger writes if this backup paused them."""
+    """Resume the ledger and forecast databases if this backup paused them."""
+    _resume(hass)
+
+
+def _resume(hass: HomeAssistant) -> None:
+    for database in hass.data.pop(_PAUSED_DATABASES, []):
+        database.resume_after_backup()
     BACKUP_GATE.resume(hass.data.pop(_PAUSE_TOKEN, None))

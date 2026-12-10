@@ -32,6 +32,7 @@ from custom_components.energyadvisor.grid_resale import (
 from custom_components.energyadvisor.grid_resale_http import GridResaleExportView
 from custom_components.energyadvisor.sensor.gridresalesensor import GridResaleSensor
 from custom_components.energyadvisor.services import async_setup_resale_services
+from custom_components.energyadvisor.sqlite_db import SQLiteDatabase
 
 BASE = datetime(2025, 6, 1, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -994,8 +995,11 @@ async def test_backup_hooks_pause_ledger_with_no_wal_side_files(
     forecast.execute("CREATE TABLE t (x)")
     forecast.execute("INSERT INTO t VALUES (1)")
     forecast.commit()
+    database = SQLiteDatabase(hass, "forecast", lambda: forecast)
+    database.connection  # noqa: B018 - opens it
     hass.data.setdefault(DOMAIN, {})["entry"] = SimpleNamespace(
-        solar_coordinator=SimpleNamespace(_db=forecast), household_coordinator=None
+        solar_coordinator=SimpleNamespace(database=database),
+        household_coordinator=None,
     )
 
     await backup.async_pre_backup(hass)
@@ -1006,8 +1010,11 @@ async def test_backup_hooks_pause_ledger_with_no_wal_side_files(
         writer.start()
         writer.join(0.2)
         assert writer.is_alive()
+        # Forecast jobs wait for the backup too.
+        assert database.lock.locked()
     finally:
         await backup.async_post_backup(hass)
+    assert not database.lock.locked()
     writer.join(5)
     assert not writer.is_alive()
     assert ledger.latest_end() == BASE + HOUR
@@ -1088,23 +1095,74 @@ async def test_cancelled_pre_backup_does_not_leave_ledger_paused(
     assert ledger.latest_end() == BASE + HOUR
 
 
-async def test_pre_backup_resumes_ledger_when_checkpointing_fails(
-    hass, ledger, backup_gate, monkeypatch
+async def test_pre_backup_resumes_everything_when_a_database_pause_fails(
+    hass, ledger, backup_gate
 ):
     from custom_components.energyadvisor import backup
 
+    first = SQLiteDatabase(hass, "first", MagicMock())
+    second = SQLiteDatabase(hass, "second", MagicMock())
+    second.async_pause_for_backup = AsyncMock(side_effect=RuntimeError)
     hass.data.setdefault(DOMAIN, {})["entry"] = SimpleNamespace(
-        solar_coordinator=SimpleNamespace(_db=object()), household_coordinator=None
+        solar_coordinator=SimpleNamespace(database=first),
+        household_coordinator=SimpleNamespace(database=second),
     )
-    monkeypatch.setattr(backup, "_checkpoint", MagicMock(side_effect=RuntimeError))
     try:
         with pytest.raises(RuntimeError):
             await backup.async_pre_backup(hass)
         assert not backup_gate.paused
+        assert not first.lock.locked()
         await backup.async_post_backup(hass)
         await hass.async_add_executor_job(add, ledger, 0, values(imported=1.0))
     finally:
         hass.data[DOMAIN].pop("entry")
+
+
+async def test_pre_backup_fails_when_a_forecast_database_stays_busy(
+    hass, ledger, backup_gate, monkeypatch
+):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.energyadvisor import backup
+
+    monkeypatch.setattr(backup, "PAUSE_TIMEOUT_SECONDS", 0.1)
+    database = SQLiteDatabase(hass, "busy", MagicMock())
+    hass.data.setdefault(DOMAIN, {})["entry"] = SimpleNamespace(
+        solar_coordinator=SimpleNamespace(database=database),
+        household_coordinator=None,
+    )
+    await database.lock.acquire()  # a long-running job
+    try:
+        with pytest.raises(HomeAssistantError, match="stayed busy"):
+            await backup.async_pre_backup(hass)
+        assert not backup_gate.paused
+        await backup.async_post_backup(hass)
+        # The job's lock is still its own.
+        assert database.lock.locked()
+    finally:
+        database.lock.release()
+        hass.data[DOMAIN].pop("entry")
+
+
+async def test_closed_forecast_database_is_not_paused(hass, backup_gate):
+    from custom_components.energyadvisor import backup
+
+    opener = MagicMock()
+    database = SQLiteDatabase(hass, "closed", opener)
+    await database.async_close()
+    hass.data.setdefault(DOMAIN, {})["entry"] = SimpleNamespace(
+        solar_coordinator=SimpleNamespace(database=database),
+        household_coordinator=None,
+    )
+    try:
+        await backup.async_pre_backup(hass)
+        assert not database.lock.locked()
+        await backup.async_post_backup(hass)
+    finally:
+        hass.data[DOMAIN].pop("entry")
+    opener.assert_not_called()
+    with pytest.raises(RuntimeError, match="closed"):
+        database.connection  # noqa: B018
 
 
 def test_backup_gate_resumes_only_for_its_own_token():

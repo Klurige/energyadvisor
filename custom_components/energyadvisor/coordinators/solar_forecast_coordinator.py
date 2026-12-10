@@ -55,7 +55,6 @@ import asyncio
 import bisect
 from collections import defaultdict, deque
 from collections.abc import Callable
-import contextlib
 from datetime import UTC, date, datetime, timedelta
 import logging
 import math
@@ -79,6 +78,7 @@ from ..const import (
     CONF_POWER_ENTITY,
     DOMAIN,
 )
+from ..sqlite_db import SQLiteDatabase
 from ..util import local_day_slot_starts_utc
 
 if TYPE_CHECKING:
@@ -229,10 +229,10 @@ class SolarForecastCoordinator:
         self.entry = entry
         self._levels_sensor = levels_sensor
 
-        self._db: sqlite3.Connection | None = None
-        # Refreshes share one connection from executor threads; the lock keeps
-        # them, and shutdown's close, from overlapping.
-        self._refresh_lock = asyncio.Lock()
+        # Refreshes, readings and a backup share one connection from executor
+        # threads; its lock keeps them, and shutdown's close, from overlapping.
+        self.database = SQLiteDatabase(hass, "solar forecast", self._open_db)
+        self._refresh_lock = self.database.lock
         self._refresh_tasks: set[asyncio.Task] = set()
         self._stopping = False
         self._listeners: list[Callable] = []
@@ -425,13 +425,17 @@ class SolarForecastCoordinator:
             len(buckets),
         )
 
+    @property
+    def _db(self) -> sqlite3.Connection | None:
+        return self.database.conn
+
+    @_db.setter
+    def _db(self, conn: sqlite3.Connection | None) -> None:
+        self.database.conn = conn
+
     def _close_db_sync(self) -> None:
         """Checkpoint WAL then close the database connection."""
-        if self._db is not None:
-            with contextlib.suppress(Exception):
-                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            self._db.close()
-            self._db = None
+        self.database.close_sync()
 
     async def _cleanup_stale_dbs(self) -> None:
         """Remove solar forecast DB files for config entries that no longer exist."""
@@ -465,11 +469,9 @@ class SolarForecastCoordinator:
         await self.hass.async_add_executor_job(_do_cleanup)
 
     def _ensure_db(self) -> sqlite3.Connection:
-        if self._db is None:
-            if self._stopping:
-                raise RuntimeError("Solar forecast database is closed")
-            self._db = self._open_db()
-        return self._db
+        if self._db is None and self._stopping:
+            raise RuntimeError("Solar forecast database is closed")
+        return self.database.connection
 
     # All DB operations below are designed to be called via async_add_executor_job
 
@@ -997,6 +999,7 @@ class SolarForecastCoordinator:
         # Use local calendar date so daily patterns align across DST changes
         local_date = now_utc.astimezone(self._local_tz).date().isoformat()
 
+        # Called from _refresh_locked, so the database lock is held.
         await self.hass.async_add_executor_job(
             self._upsert_reading, local_date, slot, om_w, actual_w
         )
@@ -1176,6 +1179,7 @@ class SolarForecastCoordinator:
         if self._refresh_tasks:
             await asyncio.wait(set(self._refresh_tasks))
         async with self._refresh_lock:
+            self.database.closed = True
             if self._db is not None:
                 await self.hass.async_add_executor_job(self._close_db_sync)
 
