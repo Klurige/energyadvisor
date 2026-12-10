@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from aiohttp import web
-from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http import HomeAssistantView, require_admin
 from homeassistant.core import HomeAssistant
 
 from .grid_resale import EXPORT_NAME
@@ -19,6 +19,7 @@ class GridResaleExportView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
 
+    @require_admin
     async def get(self, request: web.Request, filename: str) -> web.StreamResponse:
         if EXPORT_NAME.fullmatch(filename) is None:
             raise web.HTTPNotFound()

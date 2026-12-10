@@ -12,7 +12,7 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
 import voluptuous as vol
@@ -41,6 +41,21 @@ def _resolve_resale(hass: HomeAssistant, entry_id: str | None) -> GridResaleCoor
     return matches[0]
 
 
+async def _async_require_admin(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Allow the tax ledger services only to admins and to automations.
+
+    The same check as Home Assistant's admin services, which cannot return a
+    response in this version.
+    """
+    if not call.context.user_id:
+        return
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    if not user.is_admin:
+        raise Unauthorized(context=call.context)
+
+
 @callback
 def async_setup_resale_services(hass: HomeAssistant) -> None:
     """Register export and explicit, resumable history import actions."""
@@ -48,9 +63,11 @@ def async_setup_resale_services(hass: HomeAssistant) -> None:
         return
 
     async def export_resale(call: ServiceCall) -> ServiceResponse:
+        await _async_require_admin(hass, call)
         return await _resolve_resale(hass, call.data.get("entry_id")).async_export()
 
     async def import_history(call: ServiceCall) -> ServiceResponse:
+        await _async_require_admin(hass, call)
         coordinator = _resolve_resale(hass, call.data.get("entry_id"))
         start = dt_util.parse_datetime(call.data["start"])
         end = dt_util.parse_datetime(call.data["end"])

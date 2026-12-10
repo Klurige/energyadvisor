@@ -935,14 +935,59 @@ async def test_export_and_history_services_resolve_entries_and_return_responses(
         )
 
 
+@pytest.mark.parametrize(
+    "service", ["export_grid_resale", "import_grid_resale_history"]
+)
+async def test_resale_services_are_for_admins_and_automations(
+    hass, hass_admin_user, hass_read_only_user, service
+):
+    from homeassistant.core import Context
+    from homeassistant.exceptions import Unauthorized
+
+    coordinator = SimpleNamespace(
+        async_export=AsyncMock(return_value={}),
+        async_import_history=AsyncMock(return_value={}),
+    )
+    hass.data[DOMAIN] = {"one": SimpleNamespace(grid_resale_coordinator=coordinator)}
+    async_setup_resale_services(hass)
+    data = (
+        {"start": BASE.isoformat(), "end": (BASE + HOUR).isoformat()}
+        if service == "import_grid_resale_history"
+        else {}
+    )
+
+    async def call(context=None):
+        return await hass.services.async_call(
+            DOMAIN, service, data, blocking=True, return_response=True, context=context
+        )
+
+    with pytest.raises(Unauthorized):
+        await call(Context(user_id=hass_read_only_user.id))
+    assert coordinator.async_export.await_count == 0
+    assert coordinator.async_import_history.await_count == 0
+    await call(Context(user_id=hass_admin_user.id))
+    await call()  # an automation has no user
+    called = (
+        coordinator.async_import_history
+        if service == "import_grid_resale_history"
+        else coordinator.async_export
+    )
+    assert called.await_count == 2
+
+
 async def test_private_export_view_rejects_path_traversal(hass):
     view = GridResaleExportView(hass)
     with pytest.raises(web.HTTPNotFound):
         await view.get(MagicMock(), "../../token.txt")
 
 
-async def test_export_download_requires_authentication(
-    hass, hass_client, hass_client_no_auth, tmp_path, monkeypatch
+async def test_export_download_requires_an_admin(
+    hass,
+    hass_client,
+    hass_client_no_auth,
+    hass_read_only_access_token,
+    tmp_path,
+    monkeypatch,
 ):
     from aiohttp.resolver import ThreadedResolver
     from homeassistant.setup import async_setup_component
@@ -959,6 +1004,9 @@ async def test_export_download_requires_authentication(
     client = await hass_client_no_auth()
     response = await client.get(url)
     assert response.status == 401
+    client = await hass_client(hass_read_only_access_token)
+    response = await client.get(url)
+    assert response.status == 401  # the tax records are for admins only
     client = await hass_client()
     response = await client.get(url)
     assert response.status == 200
