@@ -5,17 +5,37 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+)
+from homeassistant.helpers import (
+    config_validation as cv,
+    entity_registry as er,
+    issue_registry as ir,
+)
+from homeassistant.helpers.typing import ConfigType
 
 from .const import (
+    CONF_CENTRAL_HEATING_POWER_ENTITY,
     CONF_DEBUG,
+    CONF_FORECAST_ENTITY,
     CONF_NORDPOOL_PRICES_SENSOR,
+    CONF_POWER_ENTITY,
+    CONF_POWER_METER_CONSUMPTION,
+    CONF_WEATHER_ENTITY,
     DOMAIN,
     LOGGER,
     PREFERRED_SENSOR_ENTITY_IDS,
     build_sensor_unique_id,
 )
+from .coordinators.grid_resale_coordinator import GridResaleCoordinator
+from .coordinators.heating_forecast_coordinator import HeatingForecastCoordinator
+from .coordinators.household_forecast_coordinator import (
+    HouseholdForecastCoordinator,
+)
+from .coordinators.solar_forecast_coordinator import SolarForecastCoordinator
 from .grid_resale import migrate_resale_options, resale_sources_configured
 from .grid_resale_http import GridResaleExportView
 from .models import EnergyAdvisorRuntimeData
@@ -26,8 +46,25 @@ from .services import (
     async_setup_resale_services,
     async_setup_services,
 )
+from .util import async_on_shutdown
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the services and the export view once for all entries.
+
+    Their handlers find the loaded entries when called and reject the call
+    when none fits, so they stay registered while entries come and go.
+    """
+    hass.data.setdefault(DOMAIN, {})
+    async_setup_services(hass)
+    async_setup_resale_services(hass)
+    async_setup_performance_service(hass)
+    hass.http.register_view(GridResaleExportView(hass))
+    return True
+
 
 _OLD_CONF_NORDPOOL_AREA_ID = "nordpool_area_id"
 _NEW_CONF_NORDPOOL_PRICES_SENSOR = "nordpool_prices_sensor"
@@ -212,56 +249,84 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
     hass.data.setdefault(DOMAIN, {})
-    async_setup_services(hass)
-    async_setup_resale_services(hass)
-    async_setup_performance_service(hass)
-    if "energyadvisor_grid_resale_http" not in hass.data:
-        hass.http.register_view(GridResaleExportView(hass))
-        hass.data["energyadvisor_grid_resale_http"] = True
     await _async_migrate_entity_registry(hass, entry, rename_entity_ids=False)
 
-    # The binary schedule entity is created by the sensor platform and shared
-    # with its diagnostics sensor, so set up the platforms in dependency order.
-    await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
-    await hass.config_entries.async_forward_entry_setups(
-        entry, [Platform.BINARY_SENSOR]
-    )
-    runtime_data = getattr(entry, "runtime_data", None)
-    if isinstance(runtime_data, EnergyAdvisorRuntimeData):
-        hass.data[DOMAIN][entry.entry_id] = runtime_data
+    runtime_data = EnergyAdvisorRuntimeData()
+    entry.runtime_data = runtime_data
+    hass.data[DOMAIN][entry.entry_id] = runtime_data
+
+    @callback
+    def _forget_runtime_data() -> None:
+        # Must return None: HA awaits what an unload callback returns.
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+
+    entry.async_on_unload(_forget_runtime_data)
+    try:
+        await _async_setup_coordinators(hass, entry, runtime_data)
+
+        # The binary schedule entity is created by the sensor platform and shared
+        # with its diagnostics sensor, so set up the platforms in dependency order.
+        await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
+        await hass.config_entries.async_forward_entry_setups(
+            entry, [Platform.BINARY_SENSOR]
+        )
         if runtime_data.debug_coordinator is not None:
             async_setup_debug_services(hass)
 
-    entry.async_on_unload(entry.add_update_listener(async_update_options))
+        entry.async_on_unload(entry.add_update_listener(async_update_options))
 
+    except (ConfigEntryNotReady, ConfigEntryError, ConfigEntryAuthFailed):
+        raise
+    except Exception as err:
+        # Home Assistant runs the entry's unload callbacks, which close the
+        # coordinators created so far, only for its config-entry errors.
+        raise ConfigEntryError(f"Energy Advisor setup failed: {err}") from err
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload a config entry."""
-    result = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+async def _async_setup_coordinators(
+    hass: HomeAssistant, entry: ConfigEntry, runtime_data: EnergyAdvisorRuntimeData
+) -> None:
+    """Create the coordinators that need no entities.
 
-    # Remove services when last entry is unloaded
+    Each one's shutdown is registered as soon as it exists, so an unload, a
+    failed setup or a Home Assistant stop closes it, and a reload waits for it.
+    """
+    options = entry.options
+    if options.get(CONF_POWER_METER_CONSUMPTION):
+        household = HouseholdForecastCoordinator(hass, entry)
+        async_on_shutdown(hass, entry, household.async_shutdown)
+        await household.async_setup(defer_initial_rebuild=True)
+        runtime_data.household_coordinator = household
+    if options.get(CONF_CENTRAL_HEATING_POWER_ENTITY) and options.get(
+        CONF_WEATHER_ENTITY
+    ):
+        heating = HeatingForecastCoordinator(hass, entry)
+        async_on_shutdown(hass, entry, heating.async_shutdown)
+        await heating.async_setup()
+        runtime_data.heating_coordinator = heating
+    if options.get(CONF_FORECAST_ENTITY) and options.get(CONF_POWER_ENTITY):
+        solar = SolarForecastCoordinator(hass, entry)
+        async_on_shutdown(hass, entry, solar.async_shutdown)
+        await solar.async_setup()
+        runtime_data.solar_coordinator = solar
+    resale = GridResaleCoordinator(hass, entry)
+    async_on_shutdown(hass, entry, resale.async_shutdown)
+    await resale.async_setup()
+    runtime_data.grid_resale_coordinator = resale
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a config entry; its unload callbacks close the coordinators."""
+    result = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if result:
-        runtime_data = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-        resale = getattr(runtime_data, "grid_resale_coordinator", None)
-        performance = getattr(runtime_data, "performance_coordinator", None)
-        if performance is not None:
-            await performance.async_shutdown()
-        if resale is not None:
-            await resale.async_shutdown()
-        remaining = hass.data.get(DOMAIN, {})
-        if not remaining:
-            hass.services.async_remove(DOMAIN, "get_levels")
-            hass.services.async_remove(DOMAIN, "export_grid_resale")
-            hass.services.async_remove(DOMAIN, "import_grid_resale_history")
-            hass.services.async_remove(DOMAIN, "evaluate")
-        if getattr(runtime_data, "debug_coordinator", None) is not None and not any(
-            getattr(data, "debug_coordinator", None) is not None
-            for data in remaining.values()
+        runtime_data = entry.runtime_data
+        if runtime_data.debug_coordinator is not None and not any(
+            data.debug_coordinator is not None
+            for key, data in hass.data.get(DOMAIN, {}).items()
+            if key != entry.entry_id
         ):
             async_remove_debug_services(hass)
-
     return result
 
 

@@ -27,11 +27,15 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class EnergyAdvisorRuntimeData:
-    """Per-config-entry runtime data."""
+    """Per-config-entry runtime data.
 
-    levels_sensor: PriceSensor
-    compact_sensor: CompactLevelsSensor
-    coordinator: NordpoolDataCoordinator | ElprisDebugCoordinator
+    async_setup_entry creates the coordinators that need no entities; the
+    sensor platform adds the entities and the coordinators that use them.
+    """
+
+    levels_sensor: PriceSensor | None = None
+    compact_sensor: CompactLevelsSensor | None = None
+    coordinator: NordpoolDataCoordinator | ElprisDebugCoordinator | None = None
     household_sensor: HouseholdForecastSensor | None = None
     household_coordinator: HouseholdForecastCoordinator | None = None
     heating_sensor: HeatingForecastSensor | None = None

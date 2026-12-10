@@ -662,6 +662,7 @@ async def test_setup_restart_and_new_year_keep_database_but_expire_allowance(
 ):
     from custom_components.energyadvisor import async_unload_entry
     from custom_components.energyadvisor.models import EnergyAdvisorRuntimeData
+    from custom_components.energyadvisor.util import async_on_shutdown
 
     entry, coordinator = make_coordinator(hass, tmp_path)
     now = datetime.now(UTC)
@@ -689,18 +690,14 @@ async def test_setup_restart_and_new_year_keep_database_but_expire_allowance(
     assert restored.data["tax_year"] == year + 1
     assert restored.data["eligible_export_kwh"] == 0
     assert restored.data["allowance_kwh"] == 0
-    hass.data[DOMAIN] = {
-        entry.entry_id: EnergyAdvisorRuntimeData(
-            levels_sensor=MagicMock(),
-            compact_sensor=MagicMock(),
-            coordinator=MagicMock(),
-            grid_resale_coordinator=restored,
-        )
-    }
+    # Unloading runs the shutdown async_setup_entry registered for it.
+    entry.runtime_data = EnergyAdvisorRuntimeData(grid_resale_coordinator=restored)
+    async_on_shutdown(hass, entry, restored.async_shutdown)
     with patch.object(
         hass.config_entries, "async_unload_platforms", new=AsyncMock(return_value=True)
     ):
         assert await async_unload_entry(hass, entry)
+    await entry._async_process_on_unload(hass)
     assert restored._unsubscribe is None
     assert restored.ledger.path.exists()
     data = await hass.async_add_executor_job(restored.ledger.summary, now)
@@ -848,44 +845,32 @@ async def test_always_present_sensor_handles_incomplete_or_unreviewed_sources(
 
 
 @pytest.mark.parametrize("enabled", [None, False, True])
-async def test_platform_always_creates_resale_sensor(enabled):
-    from custom_components.energyadvisor.sensor import async_setup_entry
-    from tests.test_debug_mode import _entry, _hass
+async def test_resale_coordinator_and_sensor_are_always_created(enabled):
+    from tests.test_debug_mode import (
+        _coordinator,
+        _entry,
+        _hass,
+        setup_coordinators,
+        setup_sensor_platform,
+    )
 
     hass = _hass()
     entry = _entry()
     if enabled is not None:
         entry.options["grid_resale_enabled"] = enabled
-    add_entities = MagicMock()
-    with (
-        patch(
-            "custom_components.energyadvisor.sensor.async_get_integration",
-            new=AsyncMock(return_value=MagicMock(version="1.0")),
-        ),
-        patch(
-            "custom_components.energyadvisor.sensor._resolve_nordpool_config_entry_id",
-            return_value="nordpool_entry",
-        ),
-        patch("custom_components.energyadvisor.sensor.NordpoolDataCoordinator"),
-        patch(
-            "custom_components.energyadvisor.sensor.GridResaleCoordinator",
-            autospec=True,
-        ) as coordinator,
-        patch(
-            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
-            new_callable=AsyncMock,
-        ),
-    ):
-        await async_setup_entry(hass, entry, add_entities)
-    coordinator.assert_called_once_with(hass, entry)
-    coordinator.return_value.async_setup.assert_awaited_once()
-    sensors = [
-        entity
-        for entity in add_entities.call_args.args[0]
-        if isinstance(entity, GridResaleSensor)
-    ]
+    coordinator = _coordinator()
+    coordinator_class = MagicMock(return_value=coordinator)
+    runtime_data = await setup_coordinators(
+        hass, entry, GridResaleCoordinator=coordinator_class
+    )
+    coordinator_class.assert_called_once_with(hass, entry)
+    coordinator.async_setup.assert_awaited_once()
+    assert runtime_data.grid_resale_coordinator is coordinator
+
+    entities = await setup_sensor_platform(hass, entry, runtime_data)
+    sensors = [entity for entity in entities if isinstance(entity, GridResaleSensor)]
     assert len(sensors) == 1
-    assert entry.runtime_data.grid_resale_coordinator is coordinator.return_value
+    assert sensors[0].coordinator is coordinator
 
 
 async def test_actual_solar_source_can_be_configured_without_forecast(hass):

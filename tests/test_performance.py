@@ -939,44 +939,18 @@ async def test_performance_options_never_change_existing_planner_settings():
 @pytest.mark.parametrize("legacy_enabled", [None, False, True])
 @pytest.mark.asyncio
 async def test_platform_always_starts_performance_and_registers_sensors(legacy_enabled):
-    from custom_components.energyadvisor.sensor import async_setup_entry
     from custom_components.energyadvisor.sensor.performance import PerformanceSensor
-    from tests.test_debug_mode import _entry, _hass
+    from tests.test_debug_mode import _entry, _hass, setup_sensor_platform
 
     hass = _hass()
     entry = _entry()
     if legacy_enabled is not None:
         entry.options["performance_enabled"] = legacy_enabled
-    add_entities = MagicMock()
-    with (
-        patch(
-            "custom_components.energyadvisor.sensor.async_get_integration",
-            new=AsyncMock(return_value=MagicMock(version="1.0")),
-        ),
-        patch(
-            "custom_components.energyadvisor.sensor._resolve_nordpool_config_entry_id",
-            return_value="nordpool_entry",
-        ),
-        patch("custom_components.energyadvisor.sensor.NordpoolDataCoordinator"),
-        patch(
-            "custom_components.energyadvisor.sensor.GridResaleCoordinator",
-            autospec=True,
-        ),
-        patch(
-            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
-            new_callable=AsyncMock,
-        ) as setup,
-    ):
-        await async_setup_entry(hass, entry, add_entities)
+    entities = await setup_sensor_platform(hass, entry)
 
-    setup.assert_awaited_once()
     coordinator = entry.runtime_data.performance_coordinator
     assert coordinator is not None
-    sensors = [
-        entity
-        for entity in add_entities.call_args.args[0]
-        if isinstance(entity, PerformanceSensor)
-    ]
+    sensors = [entity for entity in entities if isinstance(entity, PerformanceSensor)]
     assert len(sensors) == 1
     assert all(sensor.coordinator is coordinator for sensor in sensors)
 

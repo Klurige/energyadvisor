@@ -305,6 +305,10 @@ class SolarForecastCoordinator:
     def _longitude(self) -> float:
         return self.hass.config.longitude
 
+    def attach_price_sensor(self, levels_sensor: PriceSensor) -> None:
+        """Use the price sensor's export credit, once the sensor exists."""
+        self._levels_sensor = levels_sensor
+
     def _has_negative_export_credit(self) -> bool:
         """Return whether the current export credit is negative."""
         if self._levels_sensor is None:

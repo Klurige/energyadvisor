@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, time, timedelta, tzinfo
+import logging
 import threading
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant
 from homeassistant.util.async_ import run_callback_threadsafe
+
+_LOGGER = logging.getLogger(__name__)
 
 LEVEL_TO_COMPACT = {
     "Low": "L",
@@ -182,3 +187,26 @@ def slot_index_at(
     if index < 0 or now >= starts[index] + timedelta(minutes=slot_minutes):
         return None
     return index
+
+
+def async_on_shutdown(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    shutdown: Callable[[], Awaitable[None]],
+) -> None:
+    """Run shutdown when the entry unloads, its setup fails, or HA stops.
+
+    Register it right after creating what it closes: Home Assistant runs the
+    entry's unload callbacks when setup fails part way, so nothing created
+    before the failure is left running. Entries are not unloaded when Home
+    Assistant stops, so the stop event runs it too. Unloading waits for it.
+    """
+
+    async def run(_event: Event | None = None) -> None:
+        try:
+            await shutdown()
+        except Exception:
+            _LOGGER.exception("Shutting down %s failed", shutdown)
+
+    entry.async_on_unload(run)
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, run))

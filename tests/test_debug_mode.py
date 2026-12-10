@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import ExitStack
 import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +14,7 @@ import pytest
 import voluptuous as vol
 
 from custom_components.energyadvisor import (
+    _async_setup_coordinators,
     async_setup_entry as integration_async_setup_entry,
     async_unload_entry,
 )
@@ -249,8 +251,9 @@ async def test_debug_prices_follow_the_day_change() -> None:
 async def test_sensor_setup_in_debug_mode_uses_debug_coordinator() -> None:
     hass = _hass()
     entry = _entry(**{CONF_DEBUG: True, "currency": "EUR"})
-    entry.async_on_unload = MagicMock()
+    entry.runtime_data = EnergyAdvisorRuntimeData()
     add_entities = MagicMock()
+    shutdowns = []
 
     with (
         patch(
@@ -264,10 +267,7 @@ async def test_sensor_setup_in_debug_mode_uses_debug_coordinator() -> None:
             "custom_components.energyadvisor.sensor.NordpoolDataCoordinator"
         ) as nordpool_coordinator,
         patch.object(ElprisDebugCoordinator, "start") as start,
-        patch(
-            "custom_components.energyadvisor.sensor.GridResaleCoordinator",
-            autospec=True,
-        ),
+        _record_shutdowns(shutdowns),
         patch(
             "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
             new_callable=AsyncMock,
@@ -298,7 +298,7 @@ async def test_sensor_setup_in_debug_mode_uses_debug_coordinator() -> None:
     )
 
     with patch.object(ElprisDebugCoordinator, "stop") as stop:
-        await entry.async_on_unload.call_args_list[0].args[0]()
+        await shutdowns[-1]()
     stop.assert_called_once_with()
 
 
@@ -306,7 +306,8 @@ async def test_sensor_setup_in_debug_mode_uses_debug_coordinator() -> None:
 async def test_sensor_setup_without_debug_still_uses_nordpool() -> None:
     hass = _hass()
     entry = _entry()
-    entry.async_on_unload = MagicMock()
+    entry.runtime_data = EnergyAdvisorRuntimeData()
+    shutdowns = []
 
     with (
         patch(
@@ -320,10 +321,7 @@ async def test_sensor_setup_without_debug_still_uses_nordpool() -> None:
         patch(
             "custom_components.energyadvisor.sensor.NordpoolDataCoordinator"
         ) as nordpool_coordinator,
-        patch(
-            "custom_components.energyadvisor.sensor.GridResaleCoordinator",
-            autospec=True,
-        ),
+        _record_shutdowns(shutdowns),
         patch(
             "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
             new_callable=AsyncMock,
@@ -337,14 +335,14 @@ async def test_sensor_setup_without_debug_still_uses_nordpool() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sensor_registration_does_not_wait_for_household_history() -> None:
+async def test_entry_setup_does_not_wait_for_household_history() -> None:
     hass = _hass()
     hass.async_create_background_task.side_effect = (
         lambda coro, _name: asyncio.create_task(coro)
     )
     entry = _entry(**{CONF_POWER_METER_CONSUMPTION: "sensor.household_meter"})
     entry.async_on_unload = MagicMock()
-    add_entities = MagicMock()
+    runtime_data = EnergyAdvisorRuntimeData()
     household = HouseholdForecastCoordinator(hass, entry)
     household._async_load_state = AsyncMock()
     household._async_initialize_capture_db = AsyncMock()
@@ -363,27 +361,12 @@ async def test_sensor_registration_does_not_wait_for_household_history() -> None
     try:
         with (
             patch(
-                "custom_components.energyadvisor.sensor.async_get_integration",
-                new=AsyncMock(return_value=MagicMock(version="1.0")),
-            ),
-            patch(
-                "custom_components.energyadvisor.sensor.HouseholdForecastCoordinator",
+                "custom_components.energyadvisor.HouseholdForecastCoordinator",
                 return_value=household,
             ),
             patch(
-                "custom_components.energyadvisor.sensor._resolve_nordpool_config_entry_id",
-                return_value="nordpool_entry",
-            ),
-            patch(
-                "custom_components.energyadvisor.sensor.NordpoolDataCoordinator"
-            ) as nordpool,
-            patch(
-                "custom_components.energyadvisor.sensor.GridResaleCoordinator",
+                "custom_components.energyadvisor.GridResaleCoordinator",
                 autospec=True,
-            ),
-            patch(
-                "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
-                new_callable=AsyncMock,
             ),
             patch(f"{module}.async_track_time_change", return_value=lambda: None),
             patch(f"{module}.async_track_time_interval", return_value=lambda: None),
@@ -392,17 +375,17 @@ async def test_sensor_registration_does_not_wait_for_household_history() -> None
             ),
         ):
             await asyncio.wait_for(
-                sensor_async_setup_entry(hass, entry, add_entities), timeout=1
+                _async_setup_coordinators(hass, entry, runtime_data), timeout=1
             )
             await started.wait()
-            add_entities.assert_called_once()
-            nordpool.return_value.start.assert_called_once()
+            assert runtime_data.household_coordinator is household
             assert not household._initial_rebuild_task.done()
 
-            # Unloading waits for the forecast coordinators to close, so a
-            # reload's new setup cannot race the old instance.
+            # The shutdown is registered before the coordinator's setup runs,
+            # for unload and for Home Assistant stopping; unloading waits for
+            # it, so a reload's new setup cannot race the old instance.
             shutdown = entry.async_on_unload.call_args_list[0].args[0]
-            hass.bus.async_listen_once.assert_called_once_with(
+            hass.bus.async_listen_once.assert_any_call(
                 EVENT_HOMEASSISTANT_STOP, shutdown
             )
             unload = asyncio.create_task(shutdown())
@@ -410,11 +393,64 @@ async def test_sensor_registration_does_not_wait_for_household_history() -> None
             assert not unload.done()
             release.set()
             await asyncio.wait_for(unload, timeout=1)
-            nordpool.return_value.stop.assert_called_once()
             assert household._initial_rebuild_task is None
     finally:
         release.set()
         await household.async_shutdown()
+
+
+async def setup_sensor_platform(hass, entry, runtime_data=None) -> list:
+    """Run the sensor platform with Nord Pool and performance stubbed out.
+
+    Returns the entities it added; the runtime data defaults to an empty one.
+    """
+    entry.runtime_data = runtime_data or EnergyAdvisorRuntimeData()
+    add_entities = MagicMock()
+    with (
+        patch(
+            "custom_components.energyadvisor.sensor.async_get_integration",
+            new=AsyncMock(return_value=MagicMock(version="1.0")),
+        ),
+        patch(
+            "custom_components.energyadvisor.sensor._resolve_nordpool_config_entry_id",
+            return_value="nordpool_entry",
+        ),
+        patch("custom_components.energyadvisor.sensor.NordpoolDataCoordinator"),
+        patch(
+            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
+            new_callable=AsyncMock,
+        ),
+        _record_shutdowns([]),
+    ):
+        await sensor_async_setup_entry(hass, entry, add_entities)
+    return add_entities.call_args.args[0]
+
+
+async def setup_coordinators(hass, entry, **classes) -> EnergyAdvisorRuntimeData:
+    """Run _async_setup_coordinators with the given coordinator classes patched.
+
+    The grid resale coordinator is always created, so it is patched unless given.
+    """
+    classes.setdefault("GridResaleCoordinator", MagicMock(return_value=_coordinator()))
+    entry.async_on_unload = MagicMock()
+    runtime_data = EnergyAdvisorRuntimeData()
+    with ExitStack() as stack:
+        for name, value in classes.items():
+            stack.enter_context(patch(f"custom_components.energyadvisor.{name}", value))
+        await _async_setup_coordinators(hass, entry, runtime_data)
+    return runtime_data
+
+
+def _coordinator() -> MagicMock:
+    return MagicMock(async_setup=AsyncMock(), async_shutdown=AsyncMock())
+
+
+def _record_shutdowns(shutdowns: list):
+    """Record what the sensor platform registers to run at unload and stop."""
+    return patch(
+        "custom_components.energyadvisor.sensor.async_on_shutdown",
+        side_effect=lambda _hass, _entry, shutdown: shutdowns.append(shutdown),
+    )
 
 
 def _runtime(entity_id: str, debug_coordinator) -> SimpleNamespace:
@@ -508,18 +544,20 @@ async def test_entry_setup_registers_debug_service_only_with_debug_coordinator(
     entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_DEBUG: True})
     entry.add_to_hass(hass)
     entry.add_update_listener = MagicMock(return_value=lambda: None)
-    hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
-    entry.runtime_data = EnergyAdvisorRuntimeData(
-        levels_sensor=MagicMock(),
-        compact_sensor=MagicMock(),
-        coordinator=MagicMock(),
-        debug_coordinator=MagicMock(),
-    )
-    hass.http = MagicMock()
 
-    with patch(
-        "custom_components.energyadvisor._async_migrate_entity_registry",
-        new=AsyncMock(),
+    async def forward(entry, platforms):
+        # The sensor platform creates the debug coordinator.
+        entry.runtime_data.debug_coordinator = MagicMock()
+        return True
+
+    hass.config_entries.async_forward_entry_setups = AsyncMock(side_effect=forward)
+
+    with (
+        patch(
+            "custom_components.energyadvisor._async_migrate_entity_registry",
+            new=AsyncMock(),
+        ),
+        patch("custom_components.energyadvisor.GridResaleCoordinator", autospec=True),
     ):
         assert await integration_async_setup_entry(hass, entry) is True
 
@@ -538,13 +576,15 @@ async def test_unload_removes_debug_service_only_after_last_debug_entry(hass) ->
     async_setup_services(hass)
     async_setup_debug_services(hass)
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+    entry.runtime_data = hass.data[DOMAIN][entry.entry_id]
 
     assert await async_unload_entry(hass, entry) is True
     assert hass.services.has_service(DOMAIN, SERVICE_DEBUG_SELECT_DATE)
     assert hass.services.has_service(DOMAIN, "get_levels")
 
     hass.data[DOMAIN]["other"] = SimpleNamespace(debug_coordinator=None)
-    hass.data[DOMAIN][entry.entry_id] = SimpleNamespace(debug_coordinator=MagicMock())
+    entry.runtime_data = SimpleNamespace(debug_coordinator=MagicMock())
+    hass.data[DOMAIN][entry.entry_id] = entry.runtime_data
     assert await async_unload_entry(hass, entry) is True
     assert not hass.services.has_service(DOMAIN, SERVICE_DEBUG_SELECT_DATE)
     assert hass.services.has_service(DOMAIN, "get_levels")

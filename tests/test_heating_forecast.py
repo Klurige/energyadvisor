@@ -382,50 +382,29 @@ async def test_weather_capture_survives_restart(hass):
         ({CONF_WEATHER_ENTITY: "weather.home"}, False),
     ],
 )
-async def test_sensor_platform_creates_heating_sensor_when_configured(options, created):
-    from unittest.mock import AsyncMock
-
-    from custom_components.energyadvisor.sensor import (
-        async_setup_entry as sensor_async_setup_entry,
-    )
+async def test_heating_coordinator_and_sensor_are_created_when_configured(
+    options, created
+):
     from custom_components.energyadvisor.sensor.heatingforecastsensor import (
         HeatingForecastSensor,
     )
-    from tests.test_debug_mode import _entry as _platform_entry, _hass
+    from tests.test_debug_mode import (
+        _coordinator,
+        _entry as _platform_entry,
+        _hass,
+        setup_coordinators,
+        setup_sensor_platform,
+    )
 
     hass = _hass()
     entry = _platform_entry(**options)
-    entry.async_on_unload = MagicMock()
-    add_entities = MagicMock()
-    coordinator = MagicMock()
-    coordinator.async_setup = AsyncMock()
-    with (
-        patch(
-            "custom_components.energyadvisor.sensor.async_get_integration",
-            new=AsyncMock(return_value=MagicMock(version="1.0")),
-        ),
-        patch(
-            "custom_components.energyadvisor.sensor._resolve_nordpool_config_entry_id",
-            return_value="nordpool_entry",
-        ),
-        patch("custom_components.energyadvisor.sensor.NordpoolDataCoordinator"),
-        patch(
-            "custom_components.energyadvisor.sensor.GridResaleCoordinator",
-            autospec=True,
-        ),
-        patch(
-            "custom_components.energyadvisor.sensor.PerformanceCoordinator.async_setup",
-            new_callable=AsyncMock,
-        ),
-        patch(
-            "custom_components.energyadvisor.sensor.HeatingForecastCoordinator",
-            return_value=coordinator,
-        ),
-    ):
-        await sensor_async_setup_entry(hass, entry, add_entities)
+    coordinator = _coordinator()
+    runtime_data = await setup_coordinators(
+        hass, entry, HeatingForecastCoordinator=MagicMock(return_value=coordinator)
+    )
+    assert (runtime_data.heating_coordinator is coordinator) is created
+    assert coordinator.async_setup.await_count == (1 if created else 0)
 
-    entities = add_entities.call_args.args[0]
+    entities = await setup_sensor_platform(hass, entry, runtime_data)
     sensors = [e for e in entities if isinstance(e, HeatingForecastSensor)]
     assert len(sensors) == (1 if created else 0)
-    assert (entry.runtime_data.heating_coordinator is coordinator) is created
-    assert coordinator.async_setup.await_count == (1 if created else 0)

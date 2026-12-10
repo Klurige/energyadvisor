@@ -1,5 +1,6 @@
 """Test component setup."""
 
+import asyncio
 import sys
 import types
 from types import SimpleNamespace
@@ -14,10 +15,14 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.energyadvisor import (
     PLATFORMS,
     _async_migrate_entity_registry,
+    async_setup,
     async_setup_entry,
     async_unload_entry,
 )
 from custom_components.energyadvisor.const import (
+    CONF_CENTRAL_HEATING_POWER_ENTITY,
+    CONF_POWER_METER_CONSUMPTION,
+    CONF_WEATHER_ENTITY,
     DOMAIN,
     PREFERRED_SENSOR_ENTITY_IDS,
     build_sensor_unique_id,
@@ -327,50 +332,111 @@ async def test_new_performance_statistics_survive_registry_migration(hass):
     assert all(registry.async_get(entity.entity_id) == entity for entity in entities)
 
 
-async def test_async_setup_entry_stores_runtime_data_and_registers_reload_listener(
+async def test_async_setup_registers_services_and_export_view_once(hass):
+    hass.http = MagicMock()
+    with patch("custom_components.energyadvisor.async_setup_services") as services:
+        assert await async_setup(hass, {})
+
+    services.assert_called_once_with(hass)
+    hass.http.register_view.assert_called_once()
+    assert hass.services.has_service(DOMAIN, "export_grid_resale")
+    assert hass.services.has_service(DOMAIN, "evaluate")
+
+
+async def test_async_setup_entry_creates_runtime_data_and_owns_its_coordinators(
     hass, nordpool_resolved
 ):
     entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
     entry.add_to_hass(hass)
-    hass.http = MagicMock()
     unload_callbacks = []
     entry.async_on_unload = unload_callbacks.append
     entry.add_update_listener = MagicMock(return_value=lambda: None)
-    runtime_data = EnergyAdvisorRuntimeData(
-        levels_sensor=MagicMock(),
-        compact_sensor=MagicMock(),
-        coordinator=MagicMock(),
-        solar_sensor=MagicMock(),
-        solar_coordinator=MagicMock(),
-    )
-    entry.runtime_data = runtime_data
     hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
 
     with (
-        patch("custom_components.energyadvisor.async_setup_services") as mock_services,
         patch(
             "custom_components.energyadvisor._async_migrate_entity_registry",
             new=AsyncMock(),
         ) as mock_migrate,
+        patch(
+            "custom_components.energyadvisor.GridResaleCoordinator", autospec=True
+        ) as resale_class,
     ):
         assert await async_setup_entry(hass, entry) is True
 
-    mock_services.assert_called_once_with(hass)
-    hass.http.register_view.assert_called_once()
     mock_migrate.assert_awaited_once_with(hass, entry, rename_entity_ids=False)
     assert hass.config_entries.async_forward_entry_setups.await_args_list == [
         call(entry, [Platform.SENSOR]),
         call(entry, [Platform.BINARY_SENSOR]),
     ]
+    runtime_data = entry.runtime_data
+    assert isinstance(runtime_data, EnergyAdvisorRuntimeData)
     assert hass.data[DOMAIN][entry.entry_id] is runtime_data
+    assert runtime_data.grid_resale_coordinator is resale_class.return_value
+    # Not configured, so not created.
+    assert runtime_data.household_coordinator is None
+    assert runtime_data.solar_coordinator is None
     entry.add_update_listener.assert_called_once()
-    assert len(unload_callbacks) == 1
+
+    resale = resale_class.return_value
+    for callback in unload_callbacks:
+        result = callback()
+        if asyncio.iscoroutine(result):
+            await result
+    resale.async_shutdown.assert_awaited()
+    assert entry.entry_id not in hass.data[DOMAIN]
 
 
-async def test_async_unload_entry_removes_runtime_data_and_service():
+async def test_failed_setup_closes_the_coordinators_already_created(
+    hass, nordpool_resolved
+):
+    """A coordinator created before setup fails must not keep running."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options={
+            CONF_POWER_METER_CONSUMPTION: "sensor.meter",
+            CONF_CENTRAL_HEATING_POWER_ENTITY: "sensor.heating",
+            CONF_WEATHER_ENTITY: "weather.home",
+        },
+    )
+    entry.add_to_hass(hass)
+    hass.http = MagicMock()
+    household = MagicMock(async_setup=AsyncMock(), async_shutdown=AsyncMock())
+    heating = MagicMock(
+        async_setup=AsyncMock(side_effect=RuntimeError("boom")),
+        async_shutdown=AsyncMock(),
+    )
+    with (
+        patch(
+            "custom_components.energyadvisor._async_migrate_entity_registry",
+            new=AsyncMock(),
+        ),
+        patch(
+            "custom_components.energyadvisor.HouseholdForecastCoordinator",
+            return_value=household,
+        ),
+        patch(
+            "custom_components.energyadvisor.HeatingForecastCoordinator",
+            return_value=heating,
+        ),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    household.async_shutdown.assert_awaited()
+    heating.async_shutdown.assert_awaited()
+    assert entry.entry_id not in hass.data.get(DOMAIN, {})
+
+
+async def test_async_unload_entry_keeps_the_services():
     entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.runtime_data = SimpleNamespace(debug_coordinator=None)
     hass = MagicMock()
-    hass.data = {DOMAIN: {entry.entry_id: SimpleNamespace()}}
+    hass.data = {DOMAIN: {}}
     hass.config_entries = MagicMock()
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.services = MagicMock()
@@ -380,14 +446,7 @@ async def test_async_unload_entry_removes_runtime_data_and_service():
     hass.config_entries.async_unload_platforms.assert_awaited_once_with(
         entry, PLATFORMS
     )
-    assert entry.entry_id not in hass.data[DOMAIN]
-    hass.services.async_remove.assert_has_calls(
-        [
-            call(DOMAIN, "get_levels"),
-            call(DOMAIN, "export_grid_resale"),
-            call(DOMAIN, "import_grid_resale_history"),
-        ]
-    )
+    hass.services.async_remove.assert_not_called()
 
 
 async def test_setup_retries_when_nord_pool_entry_cannot_be_resolved(hass):
