@@ -1786,3 +1786,41 @@ async def test_heartbeat_and_unrelated_automations_do_not_rewrite_the_store(hass
     )
     coordinator._store.async_delay_save.assert_not_called()
     await coordinator.async_shutdown()
+
+
+def test_span_index_matches_a_full_scan_even_with_overlapping_rows():
+    import random
+
+    from custom_components.energyadvisor.performance import Interval, value_at
+    from custom_components.energyadvisor.performance_history import (
+        _SpanIndex,
+        interval_mean,
+    )
+
+    rng = random.Random(7)
+    rows = []
+    stamp = 0.0
+    for _ in range(2000):
+        length = rng.choice([5.0, 30.0, 300.0, 2000.0])
+        rows.append(Interval(stamp, stamp + length, rng.uniform(-5, 5)))
+        stamp += rng.choice([length, length / 2, length * 2])  # overlaps and gaps
+    series = tuple(rows)
+    shuffled = tuple(rng.sample(rows, len(rows)))
+    index = _SpanIndex()
+    for _ in range(300):
+        start = rng.uniform(-100, stamp + 100)
+        end = start + 900
+        # Sorted input sums in the same order, so results are identical.
+        assert interval_mean(index.span(series, start, end), start, end) == (
+            interval_mean(series, start, end)
+        )
+        fast, slow = (
+            interval_mean(index.span(shuffled, start, end), start, end),
+            interval_mean(shuffled, start, end),
+        )
+        assert fast[1] == pytest.approx(slow[1])
+        assert (fast[0] is None) == (slow[0] is None)
+        if fast[0] is not None:
+            assert fast[0] == pytest.approx(slow[0])
+        assert index.at(series, start) == value_at(series, start)
+    assert len(index.span(series, 1000.0, 1900.0)) < 50

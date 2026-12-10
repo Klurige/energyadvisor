@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from datetime import UTC, date, datetime, timedelta
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from typing import Any
 
 from homeassistant.core import HomeAssistant, State
@@ -260,6 +261,45 @@ def integrate_energy(
     ), coverage
 
 
+class _SpanIndex:
+    """Find the rows of a series that can overlap a span, by bisection.
+
+    Each slot of the day used to scan every reading of every series. Rows are
+    kept in start order (a stable sort, so the series' own order is kept for
+    equal starts), and a running maximum of the ends makes the lookup correct
+    even when rows overlap.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple] = {}
+
+    def _entry(self, series: tuple[Interval, ...]) -> tuple:
+        entry = self._entries.get(id(series))
+        if entry is None or entry[0] is not series:
+            ordered = sorted(series, key=lambda row: row.start)
+            entry = (
+                series,
+                ordered,
+                [row.start for row in ordered],
+                list(accumulate((row.end for row in ordered), max)),
+            )
+            self._entries[id(series)] = entry
+        return entry
+
+    def span(
+        self, series: tuple[Interval, ...], start: float, end: float
+    ) -> tuple[Interval, ...]:
+        _, ordered, starts, max_ends = self._entry(series)
+        return tuple(ordered[bisect_right(max_ends, start) : bisect_left(starts, end)])
+
+    def at(self, series: tuple[Interval, ...], stamp: float) -> Interval | None:
+        _, ordered, starts, max_ends = self._entry(series)
+        return value_at(
+            tuple(ordered[bisect_right(max_ends, stamp) : bisect_right(starts, stamp)]),
+            stamp,
+        )
+
+
 def build_evidence(
     day: date,
     tz_name: str,
@@ -331,29 +371,35 @@ def build_evidence(
     slots = []
     energy_known = {role: 0.0 for role in ENERGY_ROLES}
     price_known = credit_known = plan_known = 0.0
+    index = _SpanIndex()
     for begin in range(int(start), int(end), 900):
         finish = min(begin + 900, end)
+
         values = {}
         for role in ENERGY_ROLES:
             raw, short = energy_series[role]
-            value, covered = integrate_energy(short, begin, finish)
+            value, covered = integrate_energy(
+                index.span(short, begin, finish), begin, finish
+            )
             if value is None:
-                value, covered = integrate_energy(raw, begin, finish)
+                value, covered = integrate_energy(
+                    index.span(raw, begin, finish), begin, finish
+                )
             values[ENERGY_FIELDS[role]] = value
             energy_known[role] += covered * (finish - begin)
-        cost, cost_coverage = interval_mean(retained_prices, begin, finish)
-        credit, credit_coverage = interval_mean(
-            retained_prices, begin, finish, "credit"
-        )
+        prices = index.span(retained_prices, begin, finish)
+        recorded_prices = index.span(series.get("price", ()), begin, finish)
+        cost, cost_coverage = interval_mean(prices, begin, finish)
+        credit, credit_coverage = interval_mean(prices, begin, finish, "credit")
         if cost is None:
-            cost, cost_coverage = interval_mean(series.get("price", ()), begin, finish)
+            cost, cost_coverage = interval_mean(recorded_prices, begin, finish)
         if credit is None:
             credit, credit_coverage = interval_mean(
-                series.get("price", ()), begin, finish, "credit"
+                recorded_prices, begin, finish, "credit"
             )
         price_known += cost_coverage * (finish - begin)
         credit_known += credit_coverage * (finish - begin)
-        effective = value_at(retained_plans, begin) or value_at(
+        effective = index.at(retained_plans, begin) or index.at(
             series.get("battery_plan", ()), begin
         )
         mode = (
@@ -362,12 +408,11 @@ def build_evidence(
         target = finite(effective.attributes.get("target_soc")) if effective else None
         if mode is not None and target is not None:
             plan_known += finish - begin
-        soc_first = value_at(series.get("soc", ()), begin)
-        soc_last = value_at(series.get("soc", ()), finish)
-        power, _ = interval_mean(series.get("battery_power", ()), begin, finish)
-        battery_in, battery_out = split_power_energy(
-            series.get("battery_power", ()), begin, finish
-        )
+        soc_first = index.at(series.get("soc", ()), begin)
+        soc_last = index.at(series.get("soc", ()), finish)
+        battery_power = index.span(series.get("battery_power", ()), begin, finish)
+        power, _ = interval_mean(battery_power, begin, finish)
+        battery_in, battery_out = split_power_energy(battery_power, begin, finish)
         slots.append(
             ActualSlot(
                 start=begin,
