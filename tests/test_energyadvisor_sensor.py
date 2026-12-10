@@ -653,3 +653,29 @@ async def test_malformed_data_before_the_entity_is_added_does_not_raise(
 
     assert sensor._level == "Error Processing Data"
     sensor.async_write_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rates_version_changes_only_with_new_or_purged_slots(
+    sensor_instance, freezer
+):
+    now = datetime.datetime.combine(
+        TODAY_DATE, datetime.time(10, 30), tzinfo=TEST_TIMEZONE
+    )
+    freezer.move_to(now)
+    midnight = datetime.datetime.combine(
+        TODAY_DATE, datetime.time.min, tzinfo=TEST_TIMEZONE
+    )
+    # Today and tomorrow, 15-minute slots.
+    data = create_nordpool_raw_data(
+        midnight.astimezone(datetime.UTC), 2 * 96, [100] * (2 * 96)
+    )
+    await sensor_instance.async_update_data(data)
+    version = sensor_instance.rates_version
+
+    await sensor_instance._refresh_sensor_state()  # quarter-hour refresh
+    assert sensor_instance.rates_version == version
+
+    freezer.move_to(now + datetime.timedelta(days=1))
+    await sensor_instance._refresh_sensor_state()  # yesterday's slots purged
+    assert sensor_instance.rates_version == version + 1

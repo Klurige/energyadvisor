@@ -166,6 +166,7 @@ def _make_sensor(
 
     price_sensor = MagicMock()
     price_sensor._rates = rates
+    price_sensor.rates_version = 0
     price_sensor.async_add_update_listener.return_value = MagicMock()
 
     sensor = BatteryChargeModeSensor(
@@ -2234,3 +2235,16 @@ def test_restoring_keeps_the_good_records_among_bad_ones() -> None:
         4.0: SlotRecord(4.0, "standby", 50.0),
         5.0: SlotRecord(5.0, "sell", 20.0),
     }
+
+
+def test_price_refresh_without_new_slots_does_not_replan(make_sensor) -> None:
+    sensor = make_sensor(_valley_peak_rates(), options=BATTERY_OPTIONS)
+    sensor._request_plan = MagicMock()
+
+    sensor._handle_price_update()
+    sensor._handle_price_update()  # quarter-hour refresh, same slots
+    assert sensor._request_plan.call_count == 1
+
+    sensor._price_sensor.rates_version += 1
+    sensor._handle_price_update()
+    assert sensor._request_plan.call_count == 2

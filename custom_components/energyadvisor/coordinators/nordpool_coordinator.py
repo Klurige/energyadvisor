@@ -9,6 +9,7 @@ Outputs:
 """
 
 from collections.abc import Callable, Coroutine
+import copy
 from datetime import date, datetime, timedelta
 import logging
 from typing import Any
@@ -65,6 +66,8 @@ class NordpoolDataCoordinator:
         self.hass = hass
         self.nordpool_config_entry_id = nordpool_config_entry_id
         self.data_update_callback = data_update_callback
+        # The last payload the callback accepted; an identical one is not resent.
+        self._last_sent_payload: dict[str, Any] | None = None
         self._task_remover: list[Callable | None] = [None]
         self._current_schedule_state: list[str] = ["INITIALIZING"]
         self._is_running = False
@@ -240,10 +243,16 @@ class NordpoolDataCoordinator:
                 )
 
             payload_to_send = {"currency": self._currency, "raw": combined_raw_data}
+            if payload_to_send == self._last_sent_payload:
+                # Polling for tomorrow's prices repeats every 2 minutes; resending
+                # the same prices would re-run every planner each time.
+                _LOGGER.debug("Prices unchanged; not resending them to the sensor")
+                return
             _LOGGER.info(
                 f"Sending updated combined data to sensor. Currency: {self._currency}, Total points: {len(combined_raw_data)}"
             )
             await self.data_update_callback(payload_to_send)
+            self._last_sent_payload = copy.deepcopy(payload_to_send)
             data_sent = True
         else:
             _LOGGER.warning(

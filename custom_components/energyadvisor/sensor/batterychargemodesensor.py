@@ -447,6 +447,7 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
         self.hass = hass
         self._entry = entry
         self._price_sensor = price_sensor
+        self._planned_rates_version: int | None = None
         self._modes: list[dict[str, str | float]] = []
         self._current_mode = MODE_STANDBY
         self._soc_trace: tuple[tuple[float, float], ...] = ()
@@ -572,7 +573,15 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
 
     @callback
     def _handle_price_update(self) -> None:
-        """Plan again whenever the price slots change."""
+        """Plan again whenever the price slots change.
+
+        The price sensor also notifies when only its current price moves on,
+        at every quarter hour, which the time tick already plans for.
+        """
+        version = getattr(self._price_sensor, "rates_version", None)
+        if version is not None and version == self._planned_rates_version:
+            return
+        self._planned_rates_version = version
         self._request_plan()
 
     @callback

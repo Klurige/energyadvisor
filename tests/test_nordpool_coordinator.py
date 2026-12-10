@@ -575,3 +575,30 @@ async def test_failing_sensor_callback_does_not_stop_polling(
 
     mock_callback.assert_awaited_once()
     mock_call_later.assert_called_once()
+
+
+async def test_unchanged_prices_are_not_resent_but_changes_and_retries_are(
+    coordinator, mock_callback
+):
+    current_date = datetime.date(2025, 8, 9)
+    coordinator._currency = "EUR"
+    coordinator._data_for_current_hass_date = [
+        {
+            "start": "2025-08-09T00:00:00+02:00",
+            "end": "2025-08-09T01:00:00+02:00",
+            "value": 1.0,
+        }
+    ]
+    coordinator._date_of_current_data = current_date
+
+    mock_callback.side_effect = RuntimeError("sensor failed")
+    with pytest.raises(RuntimeError):
+        await coordinator._send_updated_data_to_sensor(current_date)
+    mock_callback.side_effect = None
+    await coordinator._send_updated_data_to_sensor(current_date)  # retried
+    await coordinator._send_updated_data_to_sensor(current_date)  # unchanged
+    assert mock_callback.await_count == 2
+
+    coordinator._data_for_current_hass_date[0]["value"] = 2.0  # changed in place
+    await coordinator._send_updated_data_to_sensor(current_date)
+    assert mock_callback.await_count == 3

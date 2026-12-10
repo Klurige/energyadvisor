@@ -167,6 +167,9 @@ class PriceSensor(SensorEntity):
         self._device_class = SensorDeviceClass.MONETARY
         self._icon = "mdi:flash"
         self._rates = []
+        # Changes whenever the rate slots change (new data or old slots purged),
+        # so listeners can tell a new price list from a state refresh.
+        self.rates_version = 0
         self._rank = 0
 
         self._attr_device_info = device_info
@@ -500,6 +503,7 @@ class PriceSensor(SensorEntity):
                 ]
                 purged_count = original_rate_count - len(self._rates)
                 if purged_count > 0:
+                    self.rates_version += 1
                     _LOGGER.debug(
                         f"Purged {purged_count} old entries from self._rates. Current count: {len(self._rates)}"
                     )
@@ -612,6 +616,7 @@ class PriceSensor(SensorEntity):
                 self._unit_of_measurement = f"{self._currency}/kWh"
 
             self._rates = []
+            self.rates_version += 1
             raw_price_entries = nordpool_data.get("raw", [])
 
             if raw_price_entries:
