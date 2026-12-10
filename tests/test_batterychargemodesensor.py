@@ -1060,14 +1060,41 @@ def test_soc_entity_accepts_percent_signs_and_decimal_commas(hass) -> None:
 
 
 @pytest.mark.parametrize("state", ["unknown", "unavailable", "abc", "nan", None])
-def test_unusable_soc_falls_back_to_min_soc_without_a_previous_plan(
-    hass, state
-) -> None:
+def test_unusable_soc_skips_planning_without_a_previous_plan(hass, state) -> None:
+    """An assumed SoC could start grid charging that the real SoC doesn't need."""
     sensor = _soc_sensor(hass, state, options={CONF_BATTERY_MIN_SOC_PCT: 7})
 
-    inputs = sensor._build_inputs(BASE)
+    assert sensor._build_inputs(BASE) is None
 
-    assert inputs.start_soc_pct == 7
+
+def test_without_a_soc_entity_planning_starts_from_min_soc(hass) -> None:
+    sensor = _make_sensor(
+        hass,
+        _valley_peak_rates(),
+        options={**BATTERY_OPTIONS, CONF_BATTERY_MIN_SOC_PCT: 7},
+    )
+
+    assert sensor._build_inputs(BASE).start_soc_pct == 7
+
+
+async def test_plan_waits_for_soc_after_restart_and_then_publishes(
+    make_sensor, hass
+) -> None:
+    sensor = _soc_sensor(hass, "unavailable")
+    await sensor.async_added_to_hass()
+    await _settle(sensor)
+    assert sensor.state == "standby"
+    assert sensor._charge_commitments == ()
+
+    hass.states.async_set(SOC_ENTITY, "80")
+    await hass.async_block_till_done()
+    await _settle(sensor)
+    try:
+        assert sensor.extra_state_attributes["modes"]
+        assert sensor._last_planned_soc_pct == 80
+    finally:
+        _remove(sensor)
+        await _settle(sensor)
 
 
 def test_start_soc_is_not_clamped_by_the_sensor_but_by_the_plan(hass) -> None:
@@ -1111,7 +1138,7 @@ async def test_dead_reckoning_ignores_the_default_fixed_modes(hass) -> None:
     sensor = _soc_sensor(hass, "unavailable", options={CONF_BATTERY_MIN_SOC_PCT: 3})
     sensor._modes = sensor._default_schedule().modes
 
-    assert sensor._build_inputs(BASE + datetime.timedelta(hours=1)).start_soc_pct == 3
+    assert sensor._build_inputs(BASE + datetime.timedelta(hours=1)) is None
 
 
 # -- sensor: load -------------------------------------------------------------

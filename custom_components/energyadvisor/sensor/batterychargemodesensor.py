@@ -623,6 +623,8 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
             self._replan_requested = False
             try:
                 inputs = self._build_inputs(self._now())
+                if inputs is None:
+                    continue
                 schedule = await self.hass.async_add_executor_job(
                     build_schedule, inputs
                 )
@@ -676,8 +678,14 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
         slots = self._price_slots({})
         return build_schedule(ScheduleInputs(tuple(slots), None, 0.0, self._now()))
 
-    def _build_inputs(self, now: datetime) -> ScheduleInputs:
-        """Copy the current prices, load forecast, SoC and options for planning."""
+    def _build_inputs(self, now: datetime) -> ScheduleInputs | None:
+        """Copy the current prices, load forecast, SoC and options for planning.
+
+        Returns None while a configured SoC entity is unreadable and no earlier
+        plan gives an estimate: planning from an assumed SoC could start grid
+        charging that the real SoC does not need. The SoC listener plans again
+        once a value arrives.
+        """
         params = self._battery_params()
         slots = self._price_slots(
             _load_by_start(self._household_forecast_slots()),
@@ -693,6 +701,9 @@ class BatteryChargeModeSensor(RestoreEntity, SensorEntity):
         if soc is None:
             soc = self._dead_reckoned_soc_pct(now)
         if soc is None:
+            if params is not None and self._entry.options.get(CONF_BATTERY_SOC_ENTITY):
+                _LOGGER.debug("Battery planning waits for a SoC value")
+                return None
             soc = params.min_soc_pct if params is not None else 0.0
         return ScheduleInputs(
             tuple(slots),
