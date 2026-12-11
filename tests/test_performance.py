@@ -1167,6 +1167,55 @@ async def test_performance_sensor_registers_with_initial_update_and_receives_rep
 
 
 @pytest.mark.asyncio
+async def test_every_performance_sensor_survives_an_initial_update(hass, caplog):
+    """The platform adds its sensors with update_before_add=True.
+
+    HA drops an entity whose initial update raises, which once left the
+    first statistic sensor (daily savings) out of the registry for good.
+    """
+    from homeassistant.helpers.entity_component import EntityComponent
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    from custom_components.energyadvisor.coordinators.performance_coordinator import (
+        PerformanceCoordinator,
+    )
+    from custom_components.energyadvisor.sensor.performance import (
+        STATISTICS,
+        PerformanceBatteryEfficiencySensor,
+        PerformanceSensor,
+        PerformanceStatisticSensor,
+    )
+
+    entry = MockConfigEntry(domain="energyadvisor", unique_id="test")
+    entry.add_to_hass(hass)
+    coordinator = PerformanceCoordinator(
+        hass, entry, SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), None
+    )
+    coordinator._publish()
+    sensors = [
+        PerformanceSensor(coordinator, entry, {}),
+        *(
+            PerformanceStatisticSensor(coordinator, entry, {}, definition)
+            for definition in STATISTICS
+        ),
+        PerformanceBatteryEfficiencySensor(coordinator, entry, {}),
+    ]
+    component = EntityComponent(logging.getLogger(__name__), "sensor", hass)
+
+    await component.async_add_entities(sensors, update_before_add=True)
+    await hass.async_block_till_done()
+
+    assert "Error on device update" not in caplog.text
+    for sensor in sensors:
+        assert sensor.entity_id is not None
+        assert hass.states.get(sensor.entity_id) is not None, sensor.unique_id
+
+    for sensor in sensors:
+        await component.async_remove_entity(sensor.entity_id)
+    await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
 async def test_observer_setup_and_unload_leave_existing_sensor_values_untouched(hass):
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 

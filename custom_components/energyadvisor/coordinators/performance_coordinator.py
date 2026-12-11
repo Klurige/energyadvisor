@@ -133,6 +133,14 @@ class PerformanceCoordinator(DataUpdateCoordinator[dict]):
         self._capture_start: float | None = None
         self._last_prune: float | None = None
 
+    async def _async_update_data(self) -> dict:
+        """Keep the published report; evaluation pushes new ones.
+
+        Entities still request a refresh, for example when they are added
+        with update_before_add, and HA drops an entity whose refresh raises.
+        """
+        return self.data
+
     async def async_setup(self) -> None:
         restored = await self._store.async_load()
         if restored:
