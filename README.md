@@ -547,15 +547,29 @@ because its timestamp is old. Invalid or unavailable readings do not earn credit
 Capture gaps longer than 120 seconds are not integrated. Restarts are recorded
 as gaps rather than integrating through downtime. Sensor attributes show the
 selected `source_entities`, `quality_status` and `history_import_count`.
-`interval_count` and `last_recorded_utc` change with every capture, so a
-change to only those is written at most every 15 minutes and they are not
-recorded in history.
+`interval_count`, `last_recorded_utc`, `grid_charged_kwh`, `allowance_kwh`,
+`estimated_interval_count` and `flagged_intervals` change with every capture or
+grid-charging interval, so a change to only those is written at most every 15
+minutes and they are not recorded in history.
+
+A live interval with neither grid charging nor battery export is extended by
+the next reading that has none either, if it follows directly, is of the same
+quality and configuration and in the same tax year, up to 15 minutes. Such
+intervals change no allowance or total. Only the reading at the start of each
+interval is stored as its evidence; the readings that extended it are not.
+Historical imports are never merged.
 
 The independent SQLite ledger is
 `/config/energyadvisor/grid_resale_<entry_id>.sqlite3` (relative to your HA
 configuration directory). It retains original source evidence, configurations,
 interval calculations, annual totals and import records, with no automatic
-purge or deletion on disable/unload. Back up this directory using a
+purge or deletion on disable/unload. Schema 3 stores live source evidence in a
+compact form (`[1, [state, unit, reported offset in µs] per role]`) only when it
+decodes back to exactly the original JSON, and identifies evidence by a hash
+instead of indexing the full text. Opening a schema-2 ledger converts every
+sample once, verifies that each decodes to the original and that the row count
+is unchanged (or changes nothing), then runs `VACUUM`. CSV exports always
+contain the original JSON evidence. Back up this directory using a
 SQLite-consistent backup or with HA stopped; copying an active database without
 its WAL can omit recent transactions. Exported CSVs are snapshots, not a
 replacement for a database backup.

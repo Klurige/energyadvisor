@@ -334,7 +334,7 @@ def test_version_one_ledger_upgrades_without_losing_evidence(ledger):
     ledger.initialize()
     assert ledger.summary(BASE) == before
     with sqlite3.connect(ledger.path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 1
 
 
@@ -1390,3 +1390,242 @@ def test_history_import_replays_only_from_the_first_changed_interval(ledger):
         ResaleLedger._replay(conn, 2025, (BASE + 30 * HOUR).isoformat())
     assert sum(s.startswith("UPDATE intervals") for s in updates) == 10
     assert _ledger_rows(ledger) == incremental
+
+
+MINUTE = timedelta(minutes=1)
+
+
+def live_evidence(at, imported="1.2", battery="0"):
+    """Evidence shaped like a live snapshot of the four source states."""
+    return {
+        "battery": {
+            "reported_utc": (at - 30 * MINUTE).isoformat(),
+            "state": battery,
+            "unit": "W",
+        },
+        "grid_export": {
+            "reported_utc": (at - timedelta(hours=9, microseconds=7)).isoformat(),
+            "state": "0.0",
+            "unit": "kW",
+        },
+        "grid_import": {
+            "reported_utc": at.isoformat(),
+            "state": imported,
+            "unit": "kW",
+        },
+        "solar": {"reported_utc": None, "state": None, "unit": None},
+    }
+
+
+def record_live(ledger, start, end, readings, evidence=None, quality="measured"):
+    return ledger.record(
+        start, end, readings, evidence or live_evidence(start), 1, "live", quality
+    )
+
+
+def test_live_evidence_is_stored_compactly_and_decodes_exactly():
+    from custom_components.energyadvisor.grid_resale import (
+        decode_evidence,
+        encode_evidence,
+    )
+
+    stamp = BASE.isoformat()
+    payload = json.dumps(live_evidence(BASE), sort_keys=True)
+    stored = encode_evidence(stamp, payload)
+    assert stored.startswith("[1,")
+    assert len(stored) < len(payload) / 2
+    assert decode_evidence(stamp, stored) == payload
+
+    other = json.dumps({"end_utc": stamp, "reason": "restart"}, sort_keys=True)
+    assert encode_evidence(stamp, other) == other
+    assert decode_evidence(stamp, other) == other
+    # A local-time report would not round-trip exactly, so it stays JSON.
+    local = live_evidence(BASE)
+    local["solar"] = {
+        "reported_utc": BASE.astimezone(STOCKHOLM).isoformat(),
+        "state": "0",
+        "unit": "W",
+    }
+    local_payload = json.dumps(local, sort_keys=True)
+    assert encode_evidence(stamp, local_payload) == local_payload
+
+
+def _make_version_2_ledger(path, rows):
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            CREATE TABLE configurations (id INTEGER PRIMARY KEY, created_utc TEXT NOT NULL,
+                options_json TEXT NOT NULL UNIQUE, rule_version INTEGER NOT NULL);
+            CREATE TABLE samples (id INTEGER PRIMARY KEY, timestamp_utc TEXT NOT NULL,
+                source TEXT NOT NULL,
+                configuration_id INTEGER NOT NULL REFERENCES configurations(id),
+                evidence_json TEXT NOT NULL,
+                UNIQUE(timestamp_utc, source, configuration_id, evidence_json));
+            CREATE TABLE intervals (start_utc TEXT PRIMARY KEY, end_utc TEXT NOT NULL,
+                tax_year INTEGER NOT NULL, sample_id INTEGER NOT NULL REFERENCES samples(id),
+                quality TEXT NOT NULL, grid_charge_kwh REAL NOT NULL,
+                battery_export_kwh REAL NOT NULL, eligible_kwh REAL NOT NULL,
+                allowance_kwh REAL NOT NULL);
+            CREATE TABLE year_totals (tax_year INTEGER PRIMARY KEY,
+                grid_charged_kwh REAL NOT NULL, eligible_export_kwh REAL NOT NULL,
+                allowance_kwh REAL NOT NULL, estimated_interval_count INTEGER NOT NULL,
+                interval_count INTEGER NOT NULL, flagged_intervals INTEGER NOT NULL);
+            CREATE TABLE interval_revisions (id INTEGER PRIMARY KEY,
+                superseded_utc TEXT NOT NULL,
+                replacement_sample_id INTEGER NOT NULL REFERENCES samples(id),
+                start_utc TEXT NOT NULL, end_utc TEXT NOT NULL,
+                tax_year INTEGER NOT NULL,
+                sample_id INTEGER NOT NULL REFERENCES samples(id),
+                quality TEXT NOT NULL, grid_charge_kwh REAL NOT NULL,
+                battery_export_kwh REAL NOT NULL, eligible_kwh REAL NOT NULL,
+                allowance_kwh REAL NOT NULL);
+            CREATE TABLE imports (id INTEGER PRIMARY KEY, created_utc TEXT NOT NULL,
+                start_utc TEXT NOT NULL, end_utc TEXT NOT NULL, source TEXT NOT NULL,
+                inserted INTEGER NOT NULL, skipped INTEGER NOT NULL);
+            INSERT INTO configurations VALUES (1, '2025-01-01T00:00:00+00:00', '{}', 1);
+            PRAGMA user_version=2;
+            """)
+        for sample_id, (stamp, source, payload) in enumerate(rows, start=1):
+            conn.execute(
+                "INSERT INTO samples VALUES (?, ?, ?, 1, ?)",
+                (sample_id, stamp, source, payload),
+            )
+            conn.execute(
+                "INSERT INTO intervals VALUES (?, ?, 2025, ?, 'measured', 0, 0, 0, 0)",
+                (stamp, stamp.replace("T00", "T01"), sample_id),
+            )
+
+
+def test_version_2_ledger_is_compacted_without_changing_any_evidence(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    rows = [
+        (
+            (BASE + day * 24 * HOUR).isoformat(),
+            "live" if day % 2 else "history_raw",
+            json.dumps(live_evidence(BASE + day * 24 * HOUR), sort_keys=True),
+        )
+        for day in range(20)
+    ]
+    rows.append(
+        (
+            (BASE + 30 * 24 * HOUR).isoformat(),
+            "restart_gap",
+            json.dumps({"end_utc": BASE.isoformat(), "reason": "restart"}),
+        )
+    )
+    _make_version_2_ledger(path, rows)
+    ledger = ResaleLedger(path)
+    before = ledger.export_csv(tmp_path / "before")
+
+    ledger.initialize()
+
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        stored = conn.execute(
+            "SELECT id, evidence_json FROM samples ORDER BY id"
+        ).fetchall()
+        assert [row[0] for row in stored] == list(range(1, 22))
+        assert sum(row[1].startswith("[1,") for row in stored) == 20
+        assert not any(
+            "evidence_json" in (row[0] or "")
+            for row in conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' "
+                "AND tbl_name='samples'"
+            )
+        )
+    after = ledger.export_csv(tmp_path / "after")
+    with before.open(encoding="utf-8-sig", newline="") as old, after.open(
+        encoding="utf-8-sig", newline=""
+    ) as new:
+        old_rows = [
+            {
+                k: v
+                for k, v in row.items()
+                if k in ("record_type", "id", "evidence_json")
+            }
+            for row in csv.DictReader(old)
+            if row["record_type"] == "samples"
+        ]
+        new_rows = [
+            {
+                k: v
+                for k, v in row.items()
+                if k in ("record_type", "id", "evidence_json")
+            }
+            for row in csv.DictReader(new)
+            if row["record_type"] == "samples"
+        ]
+    assert new_rows == old_rows
+    # The same reading is still recognised as already stored.
+    start = datetime.fromisoformat(rows[1][0])
+    ledger.record(
+        start, start + MINUTE, None, json.loads(rows[1][2]), 1, "live", "measured"
+    )
+    with sqlite3.connect(path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM samples WHERE timestamp_utc=?", (rows[1][0],)
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_zero_flow_live_readings_extend_one_interval_up_to_15_minutes(ledger):
+    idle = values(imported=1.0)
+    for minute in range(0, 20):
+        start = BASE + minute * MINUTE
+        record_live(ledger, start, start + MINUTE, idle, live_evidence(start))
+
+    with sqlite3.connect(ledger.path) as conn:
+        intervals = conn.execute(
+            "SELECT start_utc, end_utc FROM intervals ORDER BY start_utc"
+        ).fetchall()
+        samples = conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+    assert intervals == [
+        (BASE.isoformat(), (BASE + 15 * MINUTE).isoformat()),
+        ((BASE + 15 * MINUTE).isoformat(), (BASE + 20 * MINUTE).isoformat()),
+    ]
+    assert samples == 2
+    assert ledger.latest_end() == BASE + 20 * MINUTE
+
+
+def test_flows_and_quality_changes_start_a_new_interval(ledger):
+    idle = values(imported=1.0)
+    charging = values(battery=2.0, imported=3.0)
+    exporting = values(battery=-2.0, exported=2.0)
+    steps = [idle, idle, charging, charging, idle, exporting, idle, idle]
+    for minute, readings in enumerate(steps):
+        start = BASE + minute * MINUTE
+        record_live(ledger, start, start + MINUTE, readings)
+    record_live(
+        ledger, BASE + 8 * MINUTE, BASE + 9 * MINUTE, None, quality="missing_or_stale"
+    )
+
+    with sqlite3.connect(ledger.path) as conn:
+        rows = conn.execute(
+            "SELECT start_utc, end_utc, quality FROM intervals ORDER BY start_utc"
+        ).fetchall()
+    starts = [(datetime.fromisoformat(row[0]) - BASE) // MINUTE for row in rows]
+    # 0-1 idle merged, 2 and 3 charge, 4 idle, 5 export, 6-7 idle merged,
+    # 8 stale.
+    assert starts == [0, 2, 3, 4, 5, 6, 8]
+    summary = ledger.summary(BASE)
+    assert summary["grid_charged_kwh"] == pytest.approx(2 * 2.0 / 60)
+    assert summary["eligible_export_kwh"] == pytest.approx(2.0 / 60)
+
+
+def test_history_and_noncontiguous_readings_are_not_merged(ledger):
+    idle = values(imported=1.0)
+    record_live(ledger, BASE, BASE + MINUTE, idle)
+    record_live(ledger, BASE + 2 * MINUTE, BASE + 3 * MINUTE, idle)
+    ledger.record(
+        BASE + 3 * MINUTE,
+        BASE + 4 * MINUTE,
+        idle,
+        live_evidence(BASE + 3 * MINUTE),
+        1,
+        "history_raw",
+        "raw_reconstruction",
+    )
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM intervals").fetchone()[0] == 3

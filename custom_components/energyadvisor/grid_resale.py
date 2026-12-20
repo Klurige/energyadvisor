@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import csv
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import math
 import os
@@ -44,6 +45,16 @@ MAX_CAPTURE_GAP = 120
 # Exports are named by a random hex id; the download view accepts only these.
 EXPORT_NAME = re.compile(r"[a-f0-9]{32}\.csv")
 EXPORT_RETENTION_SECONDS = 24 * 3600
+# A live interval without grid charging or battery export is extended by the
+# next reading that has none either, up to this length. Only the reading at
+# the start of the interval is stored as its evidence.
+ZERO_FLOW_MAX_INTERVAL = timedelta(minutes=15)
+LEDGER_SCHEMA_VERSION = 3
+# Source evidence is stored as [version, [state, unit, reported offset in
+# microseconds from the sample time] per role in this order] when that turns
+# back into exactly the canonical JSON; other evidence is stored as JSON.
+EVIDENCE_ROLES = ("battery", "grid_export", "grid_import", "solar")
+COMPACT_EVIDENCE_VERSION = 1
 
 
 def migrate_resale_options(options: dict) -> tuple[dict, bool]:
@@ -111,6 +122,82 @@ def year_segments(start: datetime, end: datetime):
         stop = min(end, boundary)
         yield year, start, stop
         start = stop
+
+
+def evidence_digest(payload: str) -> bytes:
+    """Identify canonical evidence JSON without indexing the whole text."""
+    return hashlib.sha256(payload.encode()).digest()[:16]
+
+
+def _microseconds(delta: timedelta) -> int:
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def encode_evidence(timestamp_utc: str, payload: str) -> str:
+    """Return compact evidence that decodes to exactly payload, else payload."""
+    try:
+        evidence = json.loads(payload)
+        if not isinstance(evidence, dict) or sorted(evidence) != list(EVIDENCE_ROLES):
+            return payload
+        base = datetime.fromisoformat(timestamp_utc)
+        rows: list = [COMPACT_EVIDENCE_VERSION]
+        for role in EVIDENCE_ROLES:
+            reading = evidence[role]
+            if not isinstance(reading, dict) or set(reading) != {
+                "reported_utc",
+                "state",
+                "unit",
+            }:
+                return payload
+            reported = reading["reported_utc"]
+            offset = (
+                None
+                if reported is None
+                else _microseconds(datetime.fromisoformat(reported) - base)
+            )
+            rows.append([reading["state"], reading["unit"], offset])
+        compact = json.dumps(rows, separators=(",", ":"))
+    except (AttributeError, TypeError, ValueError):
+        return payload
+    return compact if decode_evidence(timestamp_utc, compact) == payload else payload
+
+
+def decode_evidence(timestamp_utc: str, stored: str) -> str:
+    """Return the canonical evidence JSON of a stored samples row."""
+    if not stored.startswith("["):
+        return stored
+    version, *rows = json.loads(stored)
+    if version != COMPACT_EVIDENCE_VERSION or len(rows) != len(EVIDENCE_ROLES):
+        raise ValueError(f"Unsupported compact evidence: {stored[:40]}")
+    base = datetime.fromisoformat(timestamp_utc)
+    return json.dumps(
+        {
+            role: {
+                "reported_utc": (
+                    None
+                    if offset is None
+                    else (base + timedelta(microseconds=offset)).isoformat()
+                ),
+                "state": state,
+                "unit": unit,
+            }
+            for role, (state, unit, offset) in zip(EVIDENCE_ROLES, rows, strict=True)
+        },
+        sort_keys=True,
+    )
+
+
+SAMPLES_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS {name} (
+        id INTEGER PRIMARY KEY,
+        timestamp_utc TEXT NOT NULL,
+        source TEXT NOT NULL,
+        configuration_id INTEGER NOT NULL REFERENCES configurations(id),
+        evidence_json TEXT NOT NULL,
+        evidence_sha BLOB NOT NULL,
+        UNIQUE(timestamp_utc, source, configuration_id, evidence_sha)
+    )
+    """
 
 
 class BackupGate:
@@ -225,24 +312,23 @@ class ResaleLedger:
         self.path.touch(mode=0o600, exist_ok=True)
         with self._session() as conn, conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2):
+            if version not in (0, 1, 2, LEDGER_SCHEMA_VERSION):
                 raise ValueError(f"Unsupported grid resale database version: {version}")
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript("""
+            migrate = self._has_version_2_samples(conn)
+            if migrate:
+                self._migrate_samples_to_v3(conn)
+            conn.executescript(
+                """
                 CREATE TABLE IF NOT EXISTS configurations (
                     id INTEGER PRIMARY KEY,
                     created_utc TEXT NOT NULL,
                     options_json TEXT NOT NULL UNIQUE,
                     rule_version INTEGER NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS samples (
-                    id INTEGER PRIMARY KEY,
-                    timestamp_utc TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    configuration_id INTEGER NOT NULL REFERENCES configurations(id),
-                    evidence_json TEXT NOT NULL,
-                    UNIQUE(timestamp_utc, source, configuration_id, evidence_json)
-                );
+                """
+                + SAMPLES_TABLE_SQL.format(name="samples")
+                + """;
                 CREATE INDEX IF NOT EXISTS resale_sample_source ON samples(source);
                 CREATE TABLE IF NOT EXISTS year_totals (
                     tax_year INTEGER PRIMARY KEY,
@@ -290,8 +376,79 @@ class ResaleLedger:
                     inserted INTEGER NOT NULL,
                     skipped INTEGER NOT NULL
                 );
-                PRAGMA user_version=2;
-                """)
+                PRAGMA user_version=3;
+                """
+            )
+        if migrate:
+            with self._session() as conn:
+                conn.execute("VACUUM")
+            LOGGER.info("Grid resale ledger compacted (schema 3)")
+
+    @staticmethod
+    def _has_version_2_samples(conn: sqlite3.Connection) -> bool:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(samples)")}
+        return bool(columns) and "evidence_sha" not in columns
+
+    @staticmethod
+    def _migrate_samples_to_v3(conn: sqlite3.Connection) -> None:
+        """Rebuild samples with compact evidence, verifying every row.
+
+        Ids are kept, so intervals and revisions still point at their
+        evidence. Every stored row must decode back to the original JSON, and
+        the row count must match, or nothing is changed.
+        """
+        LOGGER.info("Compacting the grid resale ledger (schema 3)")
+        # Foreign keys must be off to swap the table that others reference.
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DROP TABLE IF EXISTS samples_v3")
+            conn.execute(SAMPLES_TABLE_SQL.format(name="samples_v3"))
+            rows = conn.execute(
+                "SELECT id, timestamp_utc, source, configuration_id, evidence_json "
+                "FROM samples ORDER BY id"
+            )
+            batch = []
+            for sample_id, stamp, source, configuration_id, payload in rows:
+                stored = encode_evidence(stamp, payload)
+                if decode_evidence(stamp, stored) != payload:
+                    raise ValueError(f"Sample {sample_id} would not round-trip")
+                batch.append(
+                    (
+                        sample_id,
+                        stamp,
+                        source,
+                        configuration_id,
+                        stored,
+                        evidence_digest(payload),
+                    )
+                )
+                if len(batch) >= 5000:
+                    conn.executemany(
+                        "INSERT INTO samples_v3 VALUES (?, ?, ?, ?, ?, ?)", batch
+                    )
+                    batch.clear()
+            if batch:
+                conn.executemany(
+                    "INSERT INTO samples_v3 VALUES (?, ?, ?, ?, ?, ?)", batch
+                )
+            old_count = conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+            new_count = conn.execute("SELECT COUNT(*) FROM samples_v3").fetchone()[0]
+            if old_count != new_count:
+                raise ValueError(
+                    f"Ledger migration copied {new_count} of {old_count} samples"
+                )
+            conn.execute("DROP TABLE samples")
+            conn.execute("ALTER TABLE samples_v3 RENAME TO samples")
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("Ledger migration broke a sample reference")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
 
     def configuration(self, options: dict) -> int:
         """Retain the source mapping and polarity used for each observation."""
@@ -309,15 +466,12 @@ class ResaleLedger:
     def note_gap(self, start: datetime, end: datetime, configuration_id: int) -> None:
         """Retain downtime evidence without preventing a later historical fill."""
         with self._session() as conn, conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO samples "
-                "(timestamp_utc, source, configuration_id, evidence_json) VALUES (?, ?, ?, ?)",
-                (
-                    start.isoformat(),
-                    "restart_gap",
-                    configuration_id,
-                    json.dumps({"end_utc": end.isoformat(), "reason": "restart"}),
-                ),
+            self._insert_sample(
+                conn,
+                start.isoformat(),
+                "restart_gap",
+                configuration_id,
+                json.dumps({"end_utc": end.isoformat(), "reason": "restart"}),
             )
 
     def record(
@@ -397,17 +551,14 @@ class ResaleLedger:
         def needs_replay(year: int, since: str) -> None:
             replay_from[year] = min(since, replay_from.get(year, since))
 
+        if self._extend_zero_flow_interval(
+            conn, start, end, values, configuration_id, source, quality
+        ):
+            return 0, replay_from
         payload = json.dumps(evidence, sort_keys=True)
-        conn.execute(
-            "INSERT OR IGNORE INTO samples "
-            "(timestamp_utc, source, configuration_id, evidence_json) VALUES (?, ?, ?, ?)",
-            (start.isoformat(), source, configuration_id, payload),
+        sample_id = self._insert_sample(
+            conn, start.isoformat(), source, configuration_id, payload
         )
-        sample_id = conn.execute(
-            "SELECT id FROM samples WHERE timestamp_utc=? AND source=? "
-            "AND configuration_id=? AND evidence_json=?",
-            (start.isoformat(), source, configuration_id, payload),
-        ).fetchone()[0]
         for year, begin, stop in year_segments(start, end):
             overlaps = conn.execute(
                 "SELECT * FROM intervals WHERE start_utc < ? AND end_utc > ?",
@@ -482,6 +633,90 @@ class ResaleLedger:
             ).fetchone():
                 needs_replay(year, begin.isoformat())
         return inserted, replay_from
+
+    @staticmethod
+    def _insert_sample(
+        conn: sqlite3.Connection,
+        timestamp_utc: str,
+        source: str,
+        configuration_id: int,
+        payload: str,
+    ) -> int:
+        """Store evidence once and return its id."""
+        digest = evidence_digest(payload)
+        conn.execute(
+            "INSERT OR IGNORE INTO samples "
+            "(timestamp_utc, source, configuration_id, evidence_json, evidence_sha) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                timestamp_utc,
+                source,
+                configuration_id,
+                encode_evidence(timestamp_utc, payload),
+                digest,
+            ),
+        )
+        return conn.execute(
+            "SELECT id FROM samples WHERE timestamp_utc=? AND source=? "
+            "AND configuration_id=? AND evidence_sha=?",
+            (timestamp_utc, source, configuration_id, digest),
+        ).fetchone()[0]
+
+    @staticmethod
+    def _extend_zero_flow_interval(
+        conn: sqlite3.Connection,
+        start: datetime,
+        end: datetime,
+        values: dict[str, float] | None,
+        configuration_id: int,
+        source: str,
+        quality: str,
+    ) -> bool:
+        """Extend the latest live zero-flow interval instead of adding one.
+
+        Only when neither interval charges from or exports to the grid, they
+        are contiguous, in one tax year, of one quality and configuration, and
+        the result is at most ZERO_FLOW_MAX_INTERVAL long. Allowances and
+        totals are unchanged by such an interval, so nothing needs a replay.
+        """
+        if source != "live":
+            return False
+        segments = list(year_segments(start, end))
+        if len(segments) != 1:
+            return False
+        if values is not None and flows(
+            values, (end - start).total_seconds() / 3600
+        ) != (0.0, 0.0):
+            return False
+        previous = conn.execute(
+            "SELECT i.start_utc, i.tax_year, i.quality, i.grid_charge_kwh, "
+            "i.battery_export_kwh, i.eligible_kwh, s.source, s.configuration_id "
+            "FROM intervals i JOIN samples s ON s.id = i.sample_id "
+            "WHERE i.end_utc = ?",
+            (start.isoformat(),),
+        ).fetchone()
+        if (
+            previous is None
+            or previous["tax_year"] != segments[0][0]
+            or previous["quality"] != quality
+            or previous["grid_charge_kwh"] != 0
+            or previous["battery_export_kwh"] != 0
+            or previous["eligible_kwh"] != 0
+            or previous["source"] != "live"
+            or previous["configuration_id"] != configuration_id
+            or end - datetime.fromisoformat(previous["start_utc"])
+            > ZERO_FLOW_MAX_INTERVAL
+            or conn.execute(
+                "SELECT 1 FROM intervals WHERE start_utc >= ? LIMIT 1",
+                (start.isoformat(),),
+            ).fetchone()
+        ):
+            return False
+        conn.execute(
+            "UPDATE intervals SET end_utc=? WHERE start_utc=?",
+            (end.isoformat(), previous["start_utc"]),
+        )
+        return True
 
     @staticmethod
     def _archive_invalid_intervals(
@@ -641,7 +876,11 @@ class ResaleLedger:
             ) as output:
                 conn.execute("BEGIN")
                 columns = {
-                    table: [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+                    table: [
+                        r[1]
+                        for r in conn.execute(f"PRAGMA table_info({table})")
+                        if r[1] != "evidence_sha"
+                    ]
                     for table in tables
                 }
                 fields = list(
@@ -651,7 +890,13 @@ class ResaleLedger:
                 writer.writeheader()
                 for table in tables:
                     for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid"):
-                        writer.writerow({"record_type": table, **dict(row)})
+                        record = dict(row)
+                        if table == "samples":
+                            record.pop("evidence_sha", None)
+                            record["evidence_json"] = decode_evidence(
+                                record["timestamp_utc"], record["evidence_json"]
+                            )
+                        writer.writerow({"record_type": table, **record})
         except (OSError, sqlite3.Error):
             path.unlink(missing_ok=True)
             raise
