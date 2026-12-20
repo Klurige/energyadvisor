@@ -16,9 +16,19 @@ from ..const import PREFERRED_SENSOR_ENTITY_IDS, build_sensor_unique_id
 from ..coordinators.grid_resale_coordinator import GridResaleCoordinator
 from ..grid_resale import STOCKHOLM
 
-# Attributes that change on every capture. A change to only these is written
-# at most this often, so each source reading doesn't add a recorder row.
-VOLATILE_ATTRIBUTES = frozenset({"last_recorded_utc", "interval_count"})
+# Attributes that change with every capture or every grid-charging interval.
+# A change to only these is written at most this often and they are left out
+# of recorder rows, so each source reading doesn't store a new attribute set.
+VOLATILE_ATTRIBUTES = frozenset(
+    {
+        "last_recorded_utc",
+        "interval_count",
+        "grid_charged_kwh",
+        "allowance_kwh",
+        "estimated_interval_count",
+        "flagged_intervals",
+    }
+)
 VOLATILE_WRITE_INTERVAL = timedelta(minutes=15)
 
 

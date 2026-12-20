@@ -1302,6 +1302,42 @@ def test_sensor_writes_volatile_only_changes_at_most_every_15_minutes(freezer):
     assert "interval_count" in GridResaleSensor._unrecorded_attributes
 
 
+def test_sensor_treats_running_charge_totals_as_volatile(freezer):
+    """Grid charging changes the running totals but not the state."""
+    data = {
+        "eligible_export_kwh": 1.0,
+        "grid_charged_kwh": 5.0,
+        "allowance_kwh": 4.0,
+        "flagged_intervals": 0,
+        "estimated_interval_count": 0,
+        "tax_year": 2026,
+    }
+    coordinator = SimpleNamespace(
+        data=data, last_update_success=True, sources_configured=True
+    )
+    sensor = GridResaleSensor(
+        SimpleNamespace(entry_id="e", unique_id="u"), {}, coordinator
+    )
+    sensor.async_write_ha_state = MagicMock()
+
+    sensor._handle_coordinator_update()
+    coordinator.data = {
+        **data,
+        "grid_charged_kwh": 5.1,
+        "allowance_kwh": 4.1,
+        "flagged_intervals": 1,
+        "estimated_interval_count": 1,
+    }
+    sensor._handle_coordinator_update()
+    assert sensor.async_write_ha_state.call_count == 1
+    for key in ("grid_charged_kwh", "allowance_kwh", "flagged_intervals"):
+        assert key in GridResaleSensor._unrecorded_attributes
+
+    coordinator.data = {**coordinator.data, "tax_year": 2027}
+    sensor._handle_coordinator_update()
+    assert sensor.async_write_ha_state.call_count == 2
+
+
 def _ledger_rows(ledger):
     import sqlite3
 
