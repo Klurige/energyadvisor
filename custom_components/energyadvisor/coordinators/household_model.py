@@ -9,7 +9,7 @@ import re
 
 STORE_VERSION = 1
 STORE_MODE = "static"
-DB_SCHEMA_VERSION = 2
+DB_SCHEMA_VERSION = 3
 SLOT_MINUTES = 15
 FORECAST_HOURS = 48
 # Slots on a day without a DST change; DST days have 4 fewer or more.
@@ -70,6 +70,8 @@ RAW_SAMPLE_RETENTION_DAYS = 21
 INCREMENTAL_REBUILD_MARGIN_SLOTS = 8
 SLOT_ROW_RETENTION_DAYS = 180
 FORECAST_RUN_RETENTION_DAYS = 14
+# Older runs are thinned to the first run of each hour; only the latest is read.
+FORECAST_RUN_FULL_RETENTION = timedelta(hours=48)
 _NUMERIC_STATE_PATTERN = re.compile(r"[-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)")
 _ACTIVE_EVENT_STATES = {"on", "true", "active", "heating", "home"}
 _INACTIVE_EVENT_STATES = {"off", "false", "inactive", "idle", "standby"}

@@ -274,6 +274,129 @@ def test_forecast_runs_schema_migrates_existing_rows(tmp_path: Path) -> None:
     conn.close()
 
 
+def _create_schema_2_raw_tables(path: str) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE raw_samples (ts_utc TEXT NOT NULL, sensor_key TEXT NOT NULL, "
+            "value REAL NOT NULL, unit TEXT, quality TEXT NOT NULL, "
+            "PRIMARY KEY (ts_utc, sensor_key))"
+        )
+        conn.execute(
+            "CREATE INDEX idx_raw_samples_sensor_ts "
+            "ON raw_samples(sensor_key, ts_utc DESC)"
+        )
+        conn.execute(
+            "CREATE TABLE raw_events (ts_utc TEXT NOT NULL, event_key TEXT NOT NULL, "
+            "state_num REAL, state_text TEXT, quality TEXT NOT NULL, "
+            "PRIMARY KEY (ts_utc, event_key))"
+        )
+        conn.execute(
+            "CREATE INDEX idx_raw_events_key_ts ON raw_events(event_key, ts_utc DESC)"
+        )
+        conn.executemany(
+            "INSERT INTO raw_samples VALUES (?, ?, ?, ?, ?)",
+            [
+                (f"2026-12-01T00:{minute:02d}:00+00:00", key, minute * 1.5, "W", "ok")
+                for minute in range(60)
+                for key in ("power_meter_consumption", "grid_import_entity")
+            ],
+        )
+        conn.execute(
+            "INSERT INTO raw_events VALUES (?, ?, ?, ?, ?)",
+            ("2026-12-01T00:00:00+00:00", "water_heater", 1.0, "on", "ok"),
+        )
+        conn.execute("PRAGMA user_version = 2")
+
+
+def test_schema_2_raw_tables_are_rebuilt_without_losing_rows(tmp_path: Path) -> None:
+    coordinator, _hass = _make_coordinator(tmp_path)
+    _create_schema_2_raw_tables(coordinator._db_path())
+    with sqlite3.connect(coordinator._db_path()) as conn:
+        before = conn.execute(
+            "SELECT * FROM raw_samples ORDER BY sensor_key, ts_utc"
+        ).fetchall()
+
+    conn = coordinator._open_db()
+    after = conn.execute(
+        "SELECT * FROM raw_samples ORDER BY sensor_key, ts_utc"
+    ).fetchall()
+    assert after == before
+    assert conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 1
+    indexes = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+    }
+    assert "idx_raw_samples_sensor_ts" not in indexes
+    assert "idx_raw_events_key_ts" not in indexes
+    table_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name='raw_samples'"
+    ).fetchone()[0]
+    assert "WITHOUT ROWID" in table_sql
+    assert "PRIMARY KEY (sensor_key, ts_utc)" in table_sql
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # incremental
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == DB_SCHEMA_VERSION
+    # Latest-sample lookup still works on the new key order.
+    assert conn.execute(
+        "SELECT value FROM raw_samples WHERE sensor_key = ? "
+        "ORDER BY ts_utc DESC LIMIT 1",
+        ("grid_import_entity",),
+    ).fetchone()[0] == pytest.approx(59 * 1.5)
+    conn.close()
+
+    # Reopening a schema-3 file leaves it alone.
+    conn = coordinator._open_db()
+    assert conn.execute("SELECT COUNT(*) FROM raw_samples").fetchone()[0] == 120
+    conn.close()
+
+
+def test_new_database_uses_incremental_auto_vacuum(tmp_path: Path) -> None:
+    coordinator, _hass = _make_coordinator(tmp_path)
+    conn = coordinator._open_db()
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == DB_SCHEMA_VERSION
+    conn.close()
+
+
+def test_purge_thins_old_forecast_runs_to_one_per_hour(tmp_path: Path) -> None:
+    coordinator, _hass = _make_coordinator(tmp_path)
+    conn = coordinator._open_db()
+    coordinator._db = conn
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    runs = [
+        now - timedelta(hours=72) + timedelta(minutes=15 * index)
+        for index in range(4 * 72)
+    ]
+    conn.executemany(
+        "INSERT INTO forecast_runs (generated_at_utc, slot_start_utc, load_kw) "
+        "VALUES (?, ?, ?)",
+        [
+            (
+                coordinator._format_utc_timestamp(run),
+                coordinator._format_utc_timestamp(run),
+                1.0,
+            )
+            for run in runs
+        ],
+    )
+    conn.commit()
+
+    coordinator._purge_old_data_sync(now)
+
+    kept = [
+        row[0]
+        for row in conn.execute(
+            "SELECT generated_at_utc FROM forecast_runs ORDER BY generated_at_utc"
+        )
+    ]
+    cutoff = coordinator._format_utc_timestamp(now - timedelta(hours=48))
+    older = [run for run in kept if run < cutoff]
+    newer = [run for run in kept if run >= cutoff]
+    assert len(older) == 24  # first run of each hour from 72 h to 48 h ago
+    assert all(run[14:16] == "00" for run in older)
+    assert len(newer) == 4 * 48  # every run of the last 48 hours
+    conn.close()
+
+
 @pytest.mark.asyncio
 async def test_coordinator_creates_sqlite_schema_and_capture_targets(
     tmp_path: Path,

@@ -67,6 +67,27 @@ from .household_model import (
 
 _LOGGER = logging.getLogger(__name__)
 
+RAW_SAMPLES_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS {name} (
+        ts_utc TEXT NOT NULL,
+        sensor_key TEXT NOT NULL,
+        value REAL NOT NULL,
+        unit TEXT,
+        quality TEXT NOT NULL,
+        PRIMARY KEY (sensor_key, ts_utc)
+    ) WITHOUT ROWID
+    """
+RAW_EVENTS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS {name} (
+        ts_utc TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        state_num REAL,
+        state_text TEXT,
+        quality TEXT NOT NULL,
+        PRIMARY KEY (event_key, ts_utc)
+    ) WITHOUT ROWID
+    """
+
 
 class HouseholdForecastCoordinator(
     HouseholdCaptureMixin, HouseholdHistoryMixin, HouseholdForecastBuildMixin
@@ -591,40 +612,20 @@ class HouseholdForecastCoordinator(
 
     def _open_db(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path(), check_same_thread=False)
+        # Only takes effect on a new, empty file; older files get it in
+        # _migrate_raw_tables_to_key_order.
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS raw_samples (
-                ts_utc TEXT NOT NULL,
-                sensor_key TEXT NOT NULL,
-                value REAL NOT NULL,
-                unit TEXT,
-                quality TEXT NOT NULL,
-                PRIMARY KEY (ts_utc, sensor_key)
-            )
-            """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_raw_samples_sensor_ts "
-            "ON raw_samples(sensor_key, ts_utc DESC)"
-        )
+        self._migrate_raw_tables_to_key_order(conn)
+        # Rows are keyed and stored by sensor and time, the order every read
+        # uses, so no second index copies the table.
+        conn.execute(RAW_SAMPLES_TABLE_SQL.format(name="raw_samples"))
         # Interval energy was stored here but never read; the rebuild derives
         # it from raw_samples each time. Dropping it halves sample writes.
         conn.execute("DROP TABLE IF EXISTS interval_energy")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS raw_events (
-                ts_utc TEXT NOT NULL,
-                event_key TEXT NOT NULL,
-                state_num REAL,
-                state_text TEXT,
-                quality TEXT NOT NULL,
-                PRIMARY KEY (ts_utc, event_key)
-            )
-            """)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_raw_events_key_ts "
-            "ON raw_events(event_key, ts_utc DESC)"
-        )
+        conn.execute(RAW_EVENTS_TABLE_SQL.format(name="raw_events"))
         conn.execute("""
             CREATE TABLE IF NOT EXISTS slot_rows (
                 slot_start_utc TEXT NOT NULL PRIMARY KEY,
@@ -673,6 +674,59 @@ class HouseholdForecastCoordinator(
             conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
         conn.commit()
         return conn
+
+    @staticmethod
+    def _migrate_raw_tables_to_key_order(conn: sqlite3.Connection) -> None:
+        """Rebuild schema-2 raw tables keyed by sensor and time, then vacuum.
+
+        Schema 2 stored each sample three times: in the rowid table, in the
+        (ts_utc, key) primary-key index and in a (key, ts_utc) index. Rows are
+        copied unchanged, so no history is lost.
+        """
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if (
+            version >= 3
+            or not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_samples'"
+            ).fetchone()
+        ):
+            return
+        _LOGGER.info("Rebuilding the household forecast database (schema 3)")
+        conn.execute("BEGIN")
+        try:
+            for table, create_sql, columns in (
+                (
+                    "raw_samples",
+                    RAW_SAMPLES_TABLE_SQL,
+                    "ts_utc, sensor_key, value, unit, quality",
+                ),
+                (
+                    "raw_events",
+                    RAW_EVENTS_TABLE_SQL,
+                    "ts_utc, event_key, state_num, state_text, quality",
+                ),
+            ):
+                if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table,),
+                ).fetchone():
+                    continue
+                conn.execute(f"DROP TABLE IF EXISTS {table}_v3")
+                conn.execute(create_sql.format(name=f"{table}_v3"))
+                conn.execute(
+                    f"INSERT INTO {table}_v3 ({columns}) "
+                    f"SELECT {columns} FROM {table}"
+                )
+                conn.execute(f"DROP TABLE {table}")
+                conn.execute(f"ALTER TABLE {table}_v3 RENAME TO {table}")
+            conn.execute("PRAGMA user_version = 3")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        # A changed auto_vacuum mode needs a full VACUUM to take effect.
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("VACUUM")
 
     @property
     def _db(self) -> sqlite3.Connection | None:

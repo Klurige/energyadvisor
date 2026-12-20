@@ -29,6 +29,7 @@ from .household_model import (
     _NUMERIC_STATE_PATTERN,
     _POWER_UNITS,
     FORECAST_RUN_RETENTION_DAYS,
+    FORECAST_RUN_FULL_RETENTION,
     METER_ENTITY_META_KEY,
     QUALITY_WARNING_INVALID_SAMPLE_DROPPED,
     QUALITY_WARNING_META_KEY,
@@ -198,11 +199,21 @@ class HouseholdCaptureMixin:
             "DELETE FROM forecast_runs WHERE generated_at_utc < ?",
             (forecast_cutoff,),
         )
+        # Only the latest run is read back; older ones are kept hourly.
+        db.execute(
+            "DELETE FROM forecast_runs WHERE generated_at_utc < ? "
+            "AND generated_at_utc NOT IN ("
+            "SELECT MIN(generated_at_utc) FROM forecast_runs "
+            "GROUP BY substr(generated_at_utc, 1, 13))",
+            (self._format_utc_timestamp(now_utc - FORECAST_RUN_FULL_RETENTION),),
+        )
         db.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             ("last_raw_prune_utc", self._format_utc_timestamp(now_utc)),
         )
         db.commit()
+        # Give the pages of pruned rows back to the file system.
+        db.execute("PRAGMA incremental_vacuum")
 
     def _reset_history_if_meter_changed_sync(self) -> None:
         """Drop meter-derived history when the configured meter entity changed.

@@ -212,14 +212,18 @@ created in that case.
 
 Raw samples are written to a SQLite file next to the Home Assistant storage:
 `<config>/.storage/energyadvisor_household_forecast_<entry_id>.db` (WAL mode,
-schema version 2).
+incremental auto-vacuum, schema version 3). `raw_samples` and `raw_events` are
+`WITHOUT ROWID` tables keyed by sensor and time, the order every read uses, so
+no extra index copies them. Opening a schema-2 file rebuilds both tables with
+their rows unchanged and runs one `VACUUM`. Each daily prune ends with
+`PRAGMA incremental_vacuum`, so the file shrinks with the retained data.
 
 | Table | Content | Retention |
 |---|---|---|
 | `raw_samples` | Numeric samples per config key, written in one transaction at most a minute after capture | 21 days |
 | `raw_events` | Active-sensor states per config key | 21 days |
 | `slot_rows` | Closed 15-minute slots: net energy, `load_kw`, sample count, quality score, `features_json` | 180 days |
-| `forecast_runs` | Every published forecast | 14 days |
+| `forecast_runs` | Published forecasts; only the latest is read back | Every run for 48 hours, then the first run of each hour up to 14 days |
 | `meta` | Checkpoints (`last_finalized_slot_utc`, `last_generation_utc`, `last_raw_prune_utc`), `meter_entity_id`, `quality_warning_state` | - |
 
 `features_json` of a slot also stores the gross and subtracted appliance
