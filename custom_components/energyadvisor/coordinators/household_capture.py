@@ -212,8 +212,9 @@ class HouseholdCaptureMixin:
             ("last_raw_prune_utc", self._format_utc_timestamp(now_utc)),
         )
         db.commit()
-        # Give the pages of pruned rows back to the file system.
-        db.execute("PRAGMA incremental_vacuum")
+        # Give the pages of pruned rows back to the file system. The pragma
+        # frees one page per step, so it must be read to the end.
+        db.execute("PRAGMA incremental_vacuum").fetchall()
 
     def _reset_history_if_meter_changed_sync(self) -> None:
         """Drop meter-derived history when the configured meter entity changed.

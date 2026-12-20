@@ -394,6 +394,8 @@ def test_purge_thins_old_forecast_runs_to_one_per_hour(tmp_path: Path) -> None:
     assert len(older) == 24  # first run of each hour from 72 h to 48 h ago
     assert all(run[14:16] == "00" for run in older)
     assert len(newer) == 4 * 48  # every run of the last 48 hours
+    # Every page freed by the purge is handed back, not just the first one.
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
     conn.close()
 
 
