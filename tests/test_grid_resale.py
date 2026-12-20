@@ -1572,7 +1572,7 @@ def test_version_2_ledger_is_compacted_without_changing_any_evidence(tmp_path):
 
 def test_zero_flow_live_readings_extend_one_interval_up_to_15_minutes(ledger):
     idle = values(imported=1.0)
-    for minute in range(0, 20):
+    for minute in range(20):
         start = BASE + minute * MINUTE
         record_live(ledger, start, start + MINUTE, idle, live_evidence(start))
 
